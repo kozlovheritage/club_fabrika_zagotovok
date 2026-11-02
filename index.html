@@ -1394,6 +1394,7 @@ a{text-decoration:none;color:inherit}
     <h2 id="clubLinksTitle"></h2>
     <p>Выберите удобную платформу</p>
     <a class="club-links-choice" id="clubLinksTelegram" target="_blank" rel="noopener noreferrer"><i class="fab fa-telegram" aria-hidden="true"></i><span id="clubLinksTelegramLabel"></span></a>
+    <a class="club-links-choice" id="clubLinksVk" target="_blank" rel="noopener noreferrer" hidden><i class="fab fa-vk" aria-hidden="true"></i><span id="clubLinksVkLabel"></span></a>
     <a class="club-links-choice" id="clubLinksMax" target="_blank" rel="noopener noreferrer"><i class="fas fa-comment-dots" aria-hidden="true"></i><span id="clubLinksMaxLabel"></span></a>
     <button type="button" class="club-links-choice" id="clubLinksMaxPending" disabled hidden><i class="fas fa-comment-dots" aria-hidden="true"></i><span>Служба заботы в MAX</span><small>Скоро</small></button>
   </div>
@@ -2344,7 +2345,7 @@ function closeVideoModal(e) {
 const CLUB_LINKS={
   channel:{title:'Канал клуба',telegram:{label:'Канал в Telegram',url:'https://t.me/+adFXuYWs8IxkODJi'},max:{label:'Канал в MAX',url:'https://max.ru/join/_ZT7GtZh8OU1dJy02P0IGuOSMGmtaKuIG4RoYuZKvdU'}},
   chat:{title:'Чат участников',telegram:{label:'Чат в Telegram',url:'https://t.me/+gOVdE78-CPQ5NWYy'},max:{label:'Чат в MAX',url:'https://max.ru/join/bHgAR9ib8XuWgJ9Am0mcb0eAz2H7wI2ugutu54otqns'}},
-  care:{title:'Служба заботы',telegram:{label:'Служба заботы в Telegram',url:'https://t.me/help_club_fabrika_zagotovok_bot'},max:{label:'Служба заботы в MAX',url:null}}
+  care:{title:'Служба заботы',telegram:{label:'Служба заботы в Telegram',url:'https://t.me/zabota_veramlgn'},vk:{label:'Служба заботы ВКонтакте',url:'https://vk.ru/id1104540344'},max:{label:'Служба заботы в MAX',url:null}}
 };
 function openClubLinks(kind){
   if(kind==='chat' && currentTariff==='basic'){
@@ -2358,10 +2359,15 @@ function openClubLinks(kind){
   const telegram=document.getElementById('clubLinksTelegram');
   telegram.href=links.telegram.url;
   document.getElementById('clubLinksTelegramLabel').textContent=links.telegram.label;
+  const vk=document.getElementById('clubLinksVk');
+  vk.hidden=!links.vk;
+  if(links.vk) vk.href=links.vk.url;
+  else vk.removeAttribute('href');
+  document.getElementById('clubLinksVkLabel').textContent=links.vk?links.vk.label:'';
   const max=document.getElementById('clubLinksMax');
   const pending=document.getElementById('clubLinksMaxPending');
   max.hidden=!links.max.url;
-  pending.hidden=!!links.max.url;
+  pending.hidden=!!links.max.url || !!links.vk;
   if(links.max.url) max.href=links.max.url;
   else max.removeAttribute('href');
   document.getElementById('clubLinksMaxLabel').textContent=links.max.label;
