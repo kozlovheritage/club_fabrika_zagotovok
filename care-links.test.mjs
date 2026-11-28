@@ -7,6 +7,19 @@ const html=readFileSync(new URL('./index.html',import.meta.url),'utf8');
 const start=html.indexOf('const CLUB_LINKS=');
 const end=html.indexOf('\nfunction applyTariff()',start);
 const code=html.slice(start,end);
+const dashboardStart=html.indexOf('<div class="screen" id="screen-dashboard">');
+const dashboardFooterStart=html.indexOf('<div class="app-footer">',dashboardStart);
+const dashboardFooterEnd=html.indexOf('<div class="footer-bottom">',dashboardFooterStart);
+const memberFooter=html.slice(dashboardFooterStart,dashboardFooterEnd);
+
+test('member footer links to human support and no longer links to the support bot',()=>{
+  assert.notEqual(dashboardStart,-1);
+  assert.notEqual(dashboardFooterStart,-1);
+  assert.notEqual(dashboardFooterEnd,-1);
+  assert.match(memberFooter,/<a href="https:\/\/t\.me\/zabota_veramlgn"[^>]*>Служба заботы в Telegram<\/a>/);
+  assert.match(memberFooter,/<a href="https:\/\/vk\.ru\/id1104540344"[^>]*>Служба заботы ВКонтакте<\/a>/);
+  assert.doesNotMatch(memberFooter,/help_club_fabrika_zagotovok_bot|Бот службы заботы/);
+});
 
 function fixture(tariff='premium'){
   const elements=new Map();
