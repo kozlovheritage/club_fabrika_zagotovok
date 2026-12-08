@@ -3,24 +3,51 @@ import assert from 'node:assert/strict';
 import {readFile} from 'node:fs/promises';
 import {rejectClosedSales} from './sales-closure.mjs';
 
-for(const path of ['/session','/direct','/unknown']){
-  test(`Closed checkout rejects ${path} before any payment action`,()=>{
-    let nextCalled=false;
-    const res={
-      headers:{},set(k,v){this.headers[k]=v;return this;},
-      status(v){this.statusCode=v;return this;},
-      json(v){this.body=v;return this;}
-    };
-    rejectClosedSales({method:'POST',path},res,()=>{nextCalled=true;});
-    assert.equal(res.statusCode,403);
-    assert.equal(res.body.code,'SALES_CLOSED');
-    assert.equal(res.headers['Cache-Control'],'no-store');
-    assert.equal(nextCalled,false);
-  });
+const OPEN_AT=Date.parse('2026-12-10T12:00:00+03:00');
+const CLOSE_AT=Date.parse('2026-12-12T21:00:00+03:00');
+function requestAt(now,method='POST',path='/session') {
+  let nextCalled=false;
+  const res={
+    headers:{},set(k,v){this.headers[k]=v;return this;},
+    status(v){this.statusCode=v;return this;},
+    json(v){this.body=v;return this;}
+  };
+  rejectClosedSales({method,path},res,()=>{nextCalled=true;},now);
+  return {res,nextCalled};
 }
+
+test('Checkout is blocked before the Moscow opening time',()=>{
+  const {res,nextCalled}=requestAt(OPEN_AT-1);
+  assert.equal(res.statusCode,403);
+  assert.equal(res.body.code,'SALES_NOT_OPEN');
+  assert.equal(res.headers['Cache-Control'],'no-store');
+  assert.equal(nextCalled,false);
+});
+test('Checkout opens at the exact Moscow opening time',()=>{
+  const {res,nextCalled}=requestAt(OPEN_AT);
+  assert.equal(res.statusCode,undefined);
+  assert.equal(nextCalled,true);
+});
+test('Checkout remains open one millisecond before closing',()=>{
+  const {res,nextCalled}=requestAt(CLOSE_AT-1);
+  assert.equal(res.statusCode,undefined);
+  assert.equal(nextCalled,true);
+});
+test('Checkout closes at the exact Moscow closing time',()=>{
+  const {res,nextCalled}=requestAt(CLOSE_AT);
+  assert.equal(res.statusCode,403);
+  assert.equal(res.body.code,'SALES_CLOSED');
+  assert.equal(res.headers['Cache-Control'],'no-store');
+  assert.equal(nextCalled,false);
+});
+test('Recovery for an already-issued order stays available after closing',()=>{
+  const {res,nextCalled}=requestAt(CLOSE_AT,'POST','/direct');
+  assert.equal(res.statusCode,undefined);
+  assert.equal(nextCalled,true);
+});
 test('CORS preflight is not blocked',()=>{
   let called=false;
-  rejectClosedSales({method:'OPTIONS'},{},()=>{called=true;});
+  rejectClosedSales({method:'OPTIONS'},{},()=>{called=true;},OPEN_AT-1);
   assert.equal(called,true);
 });
 test('Guard is mounted before both checkout routes, not on payment webhooks',async()=>{
