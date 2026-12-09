@@ -43,9 +43,6 @@ export function quotePrice(tariff, promoInput = '', repeatBuyerCount = 0) {
         ? 'Промокод не найден' : 'Эти промокоды нельзя суммировать');
     }
   }
-  if (repeatBuyerDiscountRub > 0 && codes.length) {
-    throw new Error('Персональная скидка и промокод не суммируются. Удалите промокод, чтобы применить скидку по истории покупок.');
-  }
   if (!codes.length && repeatBuyerDiscountRub > 0) {
     priceRub = Math.max(0, basePriceRub - repeatBuyerDiscountRub);
   }
@@ -53,7 +50,8 @@ export function quotePrice(tariff, promoInput = '', repeatBuyerCount = 0) {
     basePriceRub,
     priceRub,
     discountRub: basePriceRub - priceRub,
-    repeatBuyerDiscountRub,
+    repeatBuyerDiscountRub: codes.length ? 0 : repeatBuyerDiscountRub,
+    availableRepeatBuyerDiscountRub: repeatBuyerDiscountRub,
     codes
   };
 }

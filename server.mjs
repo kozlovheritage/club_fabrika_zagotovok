@@ -241,6 +241,7 @@ app.post('/api/checkout/quote',async(req,res,next)=>{
       basePriceRub:quote.basePriceRub,
       discountRub:quote.discountRub,
       repeatBuyerDiscountRub:quote.repeatBuyerDiscountRub,
+      availableRepeatBuyerDiscountRub:quote.availableRepeatBuyerDiscountRub,
       priceRub:quote.priceRub
     });
   }catch(error){

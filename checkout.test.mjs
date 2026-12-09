@@ -73,7 +73,7 @@ test('collection code normalizes input and keeps one fixed price without extra r
   }
 });
 
-test('repeat-buyer discounts subtract from the selected tariff and cannot stack with promo codes', () => {
+test('repeat-buyer discounts subtract from the selected tariff and stay standalone from promo codes', () => {
   const expected = {
     premium: [7990, 7790, 7390, 6000],
     basic: [6490, 6290, 5890, 4500]
@@ -83,10 +83,10 @@ test('repeat-buyer discounts subtract from the selected tariff and cannot stack 
       const price = expected[tariff][count - 1];
       assert.equal(quotePrice(tariff, '', count).priceRub, price);
       assert.equal(quotePrice(tariff, '', count).repeatBuyerDiscountRub, [500, 700, 1100, 2490][count - 1]);
-      assert.throws(
-        () => quotePrice(tariff, 'SKIDKA1C', count),
-        /не суммируются/u
-      );
+      const promoQuote = quotePrice(tariff, 'SKIDKA1C', count);
+      assert.equal(promoQuote.priceRub, tariff === 'premium' ? 5690 : 4990);
+      assert.equal(promoQuote.repeatBuyerDiscountRub, 0);
+      assert.equal(promoQuote.availableRepeatBuyerDiscountRub, [500, 700, 1100, 2490][count - 1]);
       assert.throws(
         () => quotePrice(tariff, 'NO_SUCH_CODE', count),
         /Промокод не найден/u
