@@ -3,6 +3,7 @@ import test from 'node:test';
 import {
   buildRepeatBuyerRecords,
   lookupRepeatBuyerCount,
+  lookupRepeatBuyerQuoteCount,
   repeatBuyerDiscountForCount,
   repeatBuyerEmailHash,
   RepeatBuyerHistoryUnavailableError
@@ -102,4 +103,32 @@ test('lookup returns only the count tier after a completed import', async () => 
   };
   assert.equal(await lookupRepeatBuyerCount(pool, 'Buyer@Example.org', key, true), 3);
   assert.equal(calls, 1);
+});
+
+test('quote lookup returns no history discount when the eligibility lookup is unavailable', async () => {
+  const disabled = await lookupRepeatBuyerQuoteCount({
+    async query() { throw new Error('must not query when disabled'); }
+  }, 'buyer@example.org', key, false);
+  assert.deepEqual(disabled, {
+    repeatBuyerCount: 0,
+    repeatBuyerHistoryStatus: 'disabled'
+  });
+
+  const unavailable = await lookupRepeatBuyerQuoteCount({
+    async query() { throw new Error('simulated history table outage'); }
+  }, 'buyer@example.org', key, true);
+  assert.deepEqual(unavailable, {
+    repeatBuyerCount: 0,
+    repeatBuyerHistoryStatus: 'unavailable'
+  });
+
+  const checked = await lookupRepeatBuyerQuoteCount({
+    async query() {
+      return {rows: [{imported_record_count: 524, collection_count: 2}]};
+    }
+  }, 'buyer@example.org', key, true);
+  assert.deepEqual(checked, {
+    repeatBuyerCount: 2,
+    repeatBuyerHistoryStatus: 'checked'
+  });
 });

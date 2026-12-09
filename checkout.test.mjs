@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {createCheckout, identifyCheckout, premiumPasswordForOrder, quotePrice, normalizeBuyerName, restoreCheckout} from './checkout.mjs';
+import {createCheckout, createCheckoutQuote, identifyCheckout, premiumPasswordForOrder, quotePrice, normalizeBuyerName, restoreCheckout, verifyCheckoutQuote} from './checkout.mjs';
 
 const key = 'test-key-for-authenticated-order-identifiers';
 const env = {BASIC_PRICE_RUB: '5900', PREMIUM_PRICE_RUB: '6800'};
@@ -105,6 +105,78 @@ test('repeat-buyer discounts subtract from the selected tariff and stay standalo
       }, key).kind, 'site');
     }
   }
+});
+
+test('signed checkout quote locks the displayed price to its email, tariff, promo and expiry', () => {
+  const now = 1_800_000_000_000;
+  const quote = createCheckoutQuote({
+    tariff: 'premium',
+    buyerEmail: 'Buyer@Example.org',
+    repeatBuyerCount: 3,
+    repeatBuyerHistoryStatus: 'checked'
+  }, key, now);
+  assert.equal(quote.priceRub, 7390);
+  assert.equal(quote.repeatBuyerDiscountRub, 1100);
+  assert.equal(quote.quoteToken.includes('buyer@example.org'), false);
+
+  const valid = verifyCheckoutQuote(quote.quoteToken, {
+    tariff: 'premium',
+    buyerEmail: 'buyer@example.org',
+    promoInput: ''
+  }, key, now + 1000);
+  assert.equal(valid.repeatBuyerCount, 3);
+  assert.equal(valid.repeatBuyerHistoryStatus, 'checked');
+  assert.equal(valid.quote.priceRub, 7390);
+
+  assert.equal(verifyCheckoutQuote(quote.quoteToken, {
+    tariff: 'basic', buyerEmail: 'buyer@example.org', promoInput: ''
+  }, key, now + 1000), null);
+  assert.equal(verifyCheckoutQuote(quote.quoteToken, {
+    tariff: 'premium', buyerEmail: 'other@example.org', promoInput: ''
+  }, key, now + 1000), null);
+  assert.equal(verifyCheckoutQuote(quote.quoteToken, {
+    tariff: 'premium', buyerEmail: 'buyer@example.org', promoInput: 'SKIDKA1C'
+  }, key, now + 1000), null);
+  assert.equal(verifyCheckoutQuote(quote.quoteToken, {
+    tariff: 'premium', buyerEmail: 'buyer@example.org', promoInput: ''
+  }, key, now + 10 * 60 * 1000), null);
+  const tampered = quote.quoteToken.slice(0, -1) + (quote.quoteToken.endsWith('A') ? 'B' : 'A');
+  assert.equal(verifyCheckoutQuote(tampered, {
+    tariff: 'premium', buyerEmail: 'buyer@example.org', promoInput: ''
+  }, key, now + 1000), null);
+});
+
+test('unavailable purchase history signs a no-history price instead of blocking checkout', () => {
+  const now = 1_800_000_000_000;
+  const quote = createCheckoutQuote({
+    tariff: 'basic',
+    buyerEmail: 'buyer@example.org',
+    repeatBuyerCount: 0,
+    repeatBuyerHistoryStatus: 'unavailable'
+  }, key, now);
+  assert.equal(quote.priceRub, 6990);
+  assert.equal(quote.repeatBuyerDiscountRub, 0);
+  const valid = verifyCheckoutQuote(quote.quoteToken, {
+    tariff: 'basic', buyerEmail: 'buyer@example.org', promoInput: ''
+  }, key, now + 1000);
+  assert.equal(valid.repeatBuyerHistoryStatus, 'unavailable');
+  assert.equal(valid.repeatBuyerCount, 0);
+  assert.equal(valid.quote.priceRub, 6990);
+
+  const promo = createCheckoutQuote({
+    tariff: 'premium',
+    buyerEmail: 'buyer@example.org',
+    promoInput: 'SKIDKA1C',
+    repeatBuyerHistoryStatus: 'unavailable'
+  }, key, now);
+  assert.equal(promo.priceRub, 5690);
+  assert.equal(verifyCheckoutQuote(promo.quoteToken, {
+    tariff: 'premium', buyerEmail: 'buyer@example.org', promoInput: 'SKIDKA1C'
+  }, key, now + 1000).quote.priceRub, 5690);
+  assert.throws(() => createCheckoutQuote({
+    tariff: 'basic', buyerEmail: 'buyer@example.org',
+    repeatBuyerCount: 1, repeatBuyerHistoryStatus: 'unavailable'
+  }, key, now));
 });
 
 for (const tariff of ['basic', 'premium']) {

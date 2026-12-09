@@ -24,6 +24,7 @@ const FIXED_PRICES = {
   FABRIKA2PR: {premium: 1690, basic: 1490},
   FABRIKAB2P: {premium: 2390, basic: 1490}
 };
+const CHECKOUT_QUOTE_TTL_MS = 10 * 60 * 1000;
 
 export function quotePrice(tariff, promoInput = '', repeatBuyerCount = 0) {
   if (!PRODUCTS[tariff]) throw new Error('Неизвестный тариф');
@@ -75,6 +76,89 @@ export function normalizeBuyerName(value) {
 
 function emailTag(email, key) {
   return crypto.createHmac('sha256', key).update('club-checkout-email:' + email).digest('hex').slice(0, 16);
+}
+
+function timingSafeStringEqual(left, right, encoding = 'utf8') {
+  const leftBytes = Buffer.from(left, encoding);
+  const rightBytes = Buffer.from(right, encoding);
+  return leftBytes.length === rightBytes.length && crypto.timingSafeEqual(leftBytes, rightBytes);
+}
+
+export function createCheckoutQuote({
+  tariff,
+  buyerEmail,
+  promoInput = '',
+  repeatBuyerCount = 0,
+  repeatBuyerHistoryStatus = 'checked'
+}, key, now = Date.now()) {
+  const email = normalizedEmail(buyerEmail);
+  if (!email || !key) throw new Error('A valid email and signing key are required for a checkout quote.');
+  if (!['checked', 'unavailable', 'disabled'].includes(repeatBuyerHistoryStatus)) {
+    throw new Error('The repeat-buyer history status is invalid.');
+  }
+  if (repeatBuyerHistoryStatus !== 'checked' && repeatBuyerCount !== 0) {
+    throw new Error('An unavailable history lookup cannot grant a repeat-buyer discount.');
+  }
+  const quote = quotePrice(tariff, promoInput, repeatBuyerCount);
+  const claims = {
+    version: 1,
+    emailTag: emailTag(email, key),
+    tariff,
+    promo: quote.codes.join(' '),
+    repeatBuyerCount,
+    repeatBuyerHistoryStatus,
+    priceRub: quote.priceRub,
+    expiresAt: now + CHECKOUT_QUOTE_TTL_MS
+  };
+  const payload = Buffer.from(JSON.stringify(claims)).toString('base64url');
+  const signature = crypto.createHmac('sha256', key)
+    .update('club-checkout-quote:v1:' + payload).digest('base64url');
+  return {
+    ...quote,
+    repeatBuyerHistoryStatus,
+    quoteToken: payload + '.' + signature
+  };
+}
+
+export function verifyCheckoutQuote(token, {
+  tariff,
+  buyerEmail,
+  promoInput = ''
+}, key, now = Date.now()) {
+  if (typeof token !== 'string' || token.length > 4096 || !key) return null;
+  const [payload, signature, extra] = token.split('.');
+  if (!payload || !signature || extra !== undefined ||
+      !/^[A-Za-z0-9_-]+$/u.test(payload) || !/^[A-Za-z0-9_-]+$/u.test(signature)) return null;
+  const expectedSignature = crypto.createHmac('sha256', key)
+    .update('club-checkout-quote:v1:' + payload).digest('base64url');
+  if (!timingSafeStringEqual(signature, expectedSignature)) return null;
+
+  let claims;
+  try {
+    claims = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8'));
+  } catch {
+    return null;
+  }
+  const email = normalizedEmail(buyerEmail);
+  if (!email || claims?.version !== 1 || claims.tariff !== tariff ||
+      !Number.isSafeInteger(claims.expiresAt) || claims.expiresAt <= now ||
+      claims.expiresAt > now + CHECKOUT_QUOTE_TTL_MS ||
+      !Number.isSafeInteger(claims.repeatBuyerCount) ||
+      !['checked', 'unavailable', 'disabled'].includes(claims.repeatBuyerHistoryStatus) ||
+      (claims.repeatBuyerHistoryStatus !== 'checked' && claims.repeatBuyerCount !== 0) ||
+      typeof claims.emailTag !== 'string' ||
+      !timingSafeStringEqual(claims.emailTag, emailTag(email, key))) return null;
+  try {
+    const quote = quotePrice(tariff, promoInput, claims.repeatBuyerCount);
+    if (claims.promo !== quote.codes.join(' ') || claims.priceRub !== quote.priceRub) return null;
+    return {
+      quote,
+      repeatBuyerCount: claims.repeatBuyerCount,
+      repeatBuyerHistoryStatus: claims.repeatBuyerHistoryStatus
+    };
+  } catch {
+    return null;
+  }
 }
 
 export function premiumPasswordForOrder(orderId, key) {

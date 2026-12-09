@@ -6,7 +6,7 @@ import express from 'express';
 import multer from 'multer';
 import pg from 'pg';
 import {buildPremiumPaidContent,sendCredentialsEmail,sendBasicAccessEmail,sendAdminMailAlert} from './email.mjs';
-import {createCheckout,identifyCheckout,premiumPasswordForOrder,quotePrice,normalizeBuyerName,restoreCheckout} from './checkout.mjs';
+import {createCheckout,createCheckoutQuote,identifyCheckout,premiumPasswordForOrder,quotePrice,normalizeBuyerName,restoreCheckout,verifyCheckoutQuote} from './checkout.mjs';
 import {buildDirectPaymentForm} from './payment-recovery.mjs';
 import {describeRejectedLogin,emailDiagnosticKey,rejectedLoginHint} from './login-diagnostics.mjs';
 import {CONSENT_SCHEMA,archiveConsentDocuments,checkoutDocumentCatalog,validateCheckoutConsents,saveCheckoutConsentReceipt,renderArchivedLegalDocument} from './consents.mjs';
@@ -23,7 +23,7 @@ import {HISTORY_SCHEMA,createPaymentHistory} from './payment-history.mjs';
 import {MAIL_MONITOR_SCHEMA,pollMailStatuses,notifyMailAttention} from './mail-monitor.mjs';
 import {PRODAMUS_MAIL_SCHEMA,PLATFORM_ACCESS_NOTICE,prodamusDeliveryMode,saveProdamusMailOrder,getProdamusMailOrder,fulfillProdamusMailOrder} from './prodamus-mail.mjs';
 import {AccountDeletionError,deleteMemberAccount} from './account-deletion.mjs';
-import {lookupRepeatBuyerCount,RepeatBuyerHistoryUnavailableError} from './repeat-buyer-discounts.mjs';
+import {lookupRepeatBuyerQuoteCount} from './repeat-buyer-discounts.mjs';
 
 const {Pool}=pg;
 const scryptAsync=promisify(crypto.scrypt);
@@ -221,6 +221,11 @@ function allowCheckoutQuote(req){
   current.count+=1;
   return true;
 }
+async function resolveRepeatBuyerQuote(email){
+  const result=await lookupRepeatBuyerQuoteCount(pool,email,process.env.AUTH_CREDENTIAL_KEY,repeatBuyerDiscountsEnabled);
+  if(result.repeatBuyerHistoryStatus==='unavailable')console.warn('REPEAT_BUYER_HISTORY_LOOKUP_UNAVAILABLE');
+  return result;
+}
 app.post('/api/checkout/quote',async(req,res,next)=>{
   res.set('Cache-Control','no-store');
   if(!allowCheckoutQuote(req))return res.status(429).json({message:'Слишком много проверок цены. Повторите через минуту.'});
@@ -228,21 +233,23 @@ app.post('/api/checkout/quote',async(req,res,next)=>{
   if(tariff!=='basic'&&tariff!=='premium')return res.status(400).json({message:'Неизвестный тариф'});
   const email=normalizeEmail(req.body?.email);
   if(email.length>254||!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email))return res.status(400).json({message:'Укажите корректный email'});
-  let repeatBuyerCount;
   try{
-    repeatBuyerCount=await lookupRepeatBuyerCount(pool,email,process.env.AUTH_CREDENTIAL_KEY,repeatBuyerDiscountsEnabled);
-  }catch(error){
-    if(error instanceof RepeatBuyerHistoryUnavailableError)return res.status(503).json({message:error.message});
-    return next(error);
-  }
-  try{
-    const quote=quotePrice(tariff,req.body?.promo??'',repeatBuyerCount);
+    const history=await resolveRepeatBuyerQuote(email);
+    const quote=createCheckoutQuote({
+      tariff,
+      buyerEmail:email,
+      promoInput:req.body?.promo??'',
+      repeatBuyerCount:history.repeatBuyerCount,
+      repeatBuyerHistoryStatus:history.repeatBuyerHistoryStatus
+    },process.env.AUTH_CREDENTIAL_KEY);
     return res.json({
       basePriceRub:quote.basePriceRub,
       discountRub:quote.discountRub,
       repeatBuyerDiscountRub:quote.repeatBuyerDiscountRub,
       availableRepeatBuyerDiscountRub:quote.availableRepeatBuyerDiscountRub,
-      priceRub:quote.priceRub
+      priceRub:quote.priceRub,
+      quoteToken:quote.quoteToken,
+      repeatBuyerHistoryStatus:quote.repeatBuyerHistoryStatus
     });
   }catch(error){
     return res.status(400).json({message:error.message});
@@ -259,16 +266,27 @@ app.post('/api/checkout/session',async(req,res,next)=>{
   if(email.length>254||!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email))return res.status(400).json({message:'Укажите email для письма с доступом'});
   const buyerName=tariff==='premium'?normalizeBuyerName(req.body?.buyerName):null;
   if(tariff==='premium'&&!buyerName)return res.status(400).json({message:'Укажите имя и фамилию'});
-  let repeatBuyerCount;
-  try{
-    repeatBuyerCount=await lookupRepeatBuyerCount(pool,email,process.env.AUTH_CREDENTIAL_KEY,repeatBuyerDiscountsEnabled);
-  }catch(error){
-    if(error instanceof RepeatBuyerHistoryUnavailableError)return res.status(503).json({message:error.message});
-    return next(error);
-  }
+  const quoteToken=req.body?.quoteToken;
+  let repeatBuyerCount=0;
   let quote;
-  try{quote=quotePrice(tariff,req.body?.promo??'',repeatBuyerCount);}
-  catch(error){return res.status(400).json({message:error.message});}
+  if(quoteToken!==undefined&&quoteToken!==null&&quoteToken!==''){
+    const verified=verifyCheckoutQuote(quoteToken,{
+      tariff,
+      buyerEmail:email,
+      promoInput:req.body?.promo??''
+    },process.env.AUTH_CREDENTIAL_KEY);
+    if(!verified)return res.status(409).json({
+      code:'PRICE_QUOTE_EXPIRED',
+      message:'Цена обновилась. Проверьте её и повторите оплату.'
+    });
+    repeatBuyerCount=verified.repeatBuyerCount;
+    quote=verified.quote;
+  }else{
+    const history=await resolveRepeatBuyerQuote(email);
+    repeatBuyerCount=history.repeatBuyerCount;
+    try{quote=quotePrice(tariff,req.body?.promo??'',repeatBuyerCount);}
+    catch(error){return res.status(400).json({message:error.message});}
+  }
   let consents;
   try{consents=validateCheckoutConsents(req.body?.consents);}
   catch(error){return res.status(error.status||400).json({message:error.message});}

@@ -68,6 +68,20 @@ export async function lookupRepeatBuyerCount(pool, email, key, enabled) {
   return count;
 }
 
+export async function lookupRepeatBuyerQuoteCount(pool, email, key, enabled) {
+  if (!enabled) {
+    return {repeatBuyerCount: 0, repeatBuyerHistoryStatus: 'disabled'};
+  }
+  try {
+    return {
+      repeatBuyerCount: await lookupRepeatBuyerCount(pool, email, key, true),
+      repeatBuyerHistoryStatus: 'checked'
+    };
+  } catch {
+    return {repeatBuyerCount: 0, repeatBuyerHistoryStatus: 'unavailable'};
+  }
+}
+
 function parseDelimitedCsv(source) {
   const rows = [];
   let row = [];
