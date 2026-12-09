@@ -118,15 +118,19 @@ test('signed checkout quote locks the displayed price to its email, tariff, prom
   assert.equal(quote.priceRub, 7390);
   assert.equal(quote.repeatBuyerDiscountRub, 1100);
   assert.equal(quote.quoteToken.includes('buyer@example.org'), false);
+  const tokenClaims = JSON.parse(Buffer.from(quote.quoteToken.split('.')[0], 'base64url').toString('utf8'));
+  assert.equal(Object.hasOwn(tokenClaims, 'repeatBuyerCount'), false);
+  assert.equal(tokenClaims.availableRepeatBuyerDiscountRub, 1100);
 
   const valid = verifyCheckoutQuote(quote.quoteToken, {
     tariff: 'premium',
     buyerEmail: 'buyer@example.org',
     promoInput: ''
   }, key, now + 1000);
-  assert.equal(valid.repeatBuyerCount, 3);
   assert.equal(valid.repeatBuyerHistoryStatus, 'checked');
   assert.equal(valid.quote.priceRub, 7390);
+  const order = createCheckout('premium', key, env, 'buyer@example.org', '', 'Анна Петрова', 0, valid.quote.priceRub);
+  assert.equal(order.products[0].price, '7390.00');
 
   assert.equal(verifyCheckoutQuote(quote.quoteToken, {
     tariff: 'basic', buyerEmail: 'buyer@example.org', promoInput: ''
@@ -160,7 +164,6 @@ test('unavailable purchase history signs a no-history price instead of blocking 
     tariff: 'basic', buyerEmail: 'buyer@example.org', promoInput: ''
   }, key, now + 1000);
   assert.equal(valid.repeatBuyerHistoryStatus, 'unavailable');
-  assert.equal(valid.repeatBuyerCount, 0);
   assert.equal(valid.quote.priceRub, 6990);
 
   const promo = createCheckoutQuote({

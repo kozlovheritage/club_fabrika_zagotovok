@@ -269,6 +269,7 @@ app.post('/api/checkout/session',async(req,res,next)=>{
   const quoteToken=req.body?.quoteToken;
   let repeatBuyerCount=0;
   let quote;
+  let lockedPriceRub;
   if(quoteToken!==undefined&&quoteToken!==null&&quoteToken!==''){
     const verified=verifyCheckoutQuote(quoteToken,{
       tariff,
@@ -279,8 +280,8 @@ app.post('/api/checkout/session',async(req,res,next)=>{
       code:'PRICE_QUOTE_EXPIRED',
       message:'Цена обновилась. Проверьте её и повторите оплату.'
     });
-    repeatBuyerCount=verified.repeatBuyerCount;
     quote=verified.quote;
+    lockedPriceRub=quote.priceRub;
   }else{
     const history=await resolveRepeatBuyerQuote(email);
     repeatBuyerCount=history.repeatBuyerCount;
@@ -298,7 +299,7 @@ app.post('/api/checkout/session',async(req,res,next)=>{
       const existing=await pool.query("SELECT 1 FROM club_users WHERE (email=$1 OR login_email=$1) AND password_hash IS NOT NULL LIMIT 1",[email]);
       if(existing.rowCount)return res.status(409).json({message:'У вас уже есть доступ по этому email. Войдите в клуб или обратитесь в службу заботы, если забыли пароль.'});
     }
-    const checkout=createCheckout(tariff,process.env.AUTH_CREDENTIAL_KEY,process.env,email,quote.codes.join(' '),tariff==='premium'?buyerName:undefined,repeatBuyerCount);
+    const checkout=createCheckout(tariff,process.env.AUTH_CREDENTIAL_KEY,process.env,email,quote.codes.join(' '),tariff==='premium'?buyerName:undefined,repeatBuyerCount,lockedPriceRub);
     if(!checkout)return res.status(503).json({message:'Оплата пока недоступна'});
     {
       const client=await pool.connect();
