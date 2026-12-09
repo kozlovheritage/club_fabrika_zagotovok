@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import {repeatBuyerDiscountForCount} from './repeat-buyer-discounts.mjs';
 
 const PRODUCTS = {
   basic: {name: 'Клуб «Фабрика заготовок» — Базовый', code: 'b'},
@@ -24,12 +25,13 @@ const FIXED_PRICES = {
   FABRIKAB2P: {premium: 2390, basic: 1490}
 };
 
-export function quotePrice(tariff, promoInput = '') {
+export function quotePrice(tariff, promoInput = '', repeatBuyerCount = 0) {
   if (!PRODUCTS[tariff]) throw new Error('Неизвестный тариф');
   if (typeof promoInput !== 'string' || promoInput.length > 100) throw new Error('Некорректный промокод');
   const codes = promoInput.trim().toUpperCase().split(/[\s,;]+/u).filter(Boolean);
   if (codes.length > 2) throw new Error('Можно применить не более двух кодов SKIDKA1C');
   const basePriceRub = CURRENT_PRICES[tariff];
+  const repeatBuyerDiscountRub = repeatBuyerDiscountForCount(repeatBuyerCount);
   let priceRub = basePriceRub;
   if (codes.length) {
     if (codes.every(code => code === 'SKIDKA1C')) {
@@ -41,7 +43,17 @@ export function quotePrice(tariff, promoInput = '') {
         ? 'Промокод не найден' : 'Эти промокоды нельзя суммировать');
     }
   }
-  return {basePriceRub, priceRub, discountRub: basePriceRub - priceRub, codes};
+  if (!codes.length && repeatBuyerDiscountRub > 0) {
+    priceRub = Math.max(0, basePriceRub - repeatBuyerDiscountRub);
+  }
+  return {
+    basePriceRub,
+    priceRub,
+    discountRub: basePriceRub - priceRub,
+    repeatBuyerDiscountRub: codes.length ? 0 : repeatBuyerDiscountRub,
+    availableRepeatBuyerDiscountRub: repeatBuyerDiscountRub,
+    codes
+  };
 }
 
 function orderSignature(prefix, key) {
@@ -71,9 +83,17 @@ export function premiumPasswordForOrder(orderId, key) {
     .update('club-premium-password:' + orderId).digest('base64url').slice(0, 18);
 }
 
-export function createCheckout(tariff, key, env = process.env, buyerEmail, promoInput = '', buyerName) {
+export function createCheckout(
+  tariff,
+  key,
+  env = process.env,
+  buyerEmail,
+  promoInput = '',
+  buyerName,
+  repeatBuyerCount = 0
+) {
   const product = PRODUCTS[tariff];
-  const cents = product && quotePrice(tariff, promoInput).priceRub * 100;
+  const cents = product && quotePrice(tariff, promoInput, repeatBuyerCount).priceRub * 100;
   if (!cents || !key) return null;
   const email = buyerEmail === undefined ? null : normalizedEmail(buyerEmail);
   if (buyerEmail !== undefined && !email) return null;
