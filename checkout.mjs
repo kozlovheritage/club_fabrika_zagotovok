@@ -101,18 +101,20 @@ export function createCheckoutQuote({
   }
   const quote = quotePrice(tariff, promoInput, repeatBuyerCount);
   const claims = {
-    version: 1,
+    version: 2,
     emailTag: emailTag(email, key),
     tariff,
     promo: quote.codes.join(' '),
-    repeatBuyerCount,
     repeatBuyerHistoryStatus,
+    availableRepeatBuyerDiscountRub: quote.availableRepeatBuyerDiscountRub,
+    repeatBuyerDiscountRub: quote.repeatBuyerDiscountRub,
+    discountRub: quote.discountRub,
     priceRub: quote.priceRub,
     expiresAt: now + CHECKOUT_QUOTE_TTL_MS
   };
   const payload = Buffer.from(JSON.stringify(claims)).toString('base64url');
   const signature = crypto.createHmac('sha256', key)
-    .update('club-checkout-quote:v1:' + payload).digest('base64url');
+    .update('club-checkout-quote:v2:' + payload).digest('base64url');
   return {
     ...quote,
     repeatBuyerHistoryStatus,
@@ -130,7 +132,7 @@ export function verifyCheckoutQuote(token, {
   if (!payload || !signature || extra !== undefined ||
       !/^[A-Za-z0-9_-]+$/u.test(payload) || !/^[A-Za-z0-9_-]+$/u.test(signature)) return null;
   const expectedSignature = crypto.createHmac('sha256', key)
-    .update('club-checkout-quote:v1:' + payload).digest('base64url');
+    .update('club-checkout-quote:v2:' + payload).digest('base64url');
   if (!timingSafeStringEqual(signature, expectedSignature)) return null;
 
   let claims;
@@ -140,20 +142,34 @@ export function verifyCheckoutQuote(token, {
     return null;
   }
   const email = normalizedEmail(buyerEmail);
-  if (!email || claims?.version !== 1 || claims.tariff !== tariff ||
+  if (!email || claims?.version !== 2 || claims.tariff !== tariff ||
       !Number.isSafeInteger(claims.expiresAt) || claims.expiresAt <= now ||
       claims.expiresAt > now + CHECKOUT_QUOTE_TTL_MS ||
-      !Number.isSafeInteger(claims.repeatBuyerCount) ||
       !['checked', 'unavailable', 'disabled'].includes(claims.repeatBuyerHistoryStatus) ||
-      (claims.repeatBuyerHistoryStatus !== 'checked' && claims.repeatBuyerCount !== 0) ||
+      ![0, 500, 700, 1100, 2490].includes(claims.availableRepeatBuyerDiscountRub) ||
+      !Number.isSafeInteger(claims.repeatBuyerDiscountRub) ||
+      !Number.isSafeInteger(claims.discountRub) ||
+      (claims.repeatBuyerHistoryStatus !== 'checked' &&
+        (claims.availableRepeatBuyerDiscountRub !== 0 || claims.repeatBuyerDiscountRub !== 0)) ||
       typeof claims.emailTag !== 'string' ||
       !timingSafeStringEqual(claims.emailTag, emailTag(email, key))) return null;
   try {
-    const quote = quotePrice(tariff, promoInput, claims.repeatBuyerCount);
-    if (claims.promo !== quote.codes.join(' ') || claims.priceRub !== quote.priceRub) return null;
+    const baseQuote = quotePrice(tariff, promoInput, 0);
+    const hasPromo = baseQuote.codes.length > 0;
+    const appliedDiscount = hasPromo ? 0 : claims.availableRepeatBuyerDiscountRub;
+    const priceRub = hasPromo ? baseQuote.priceRub : Math.max(0, baseQuote.basePriceRub - appliedDiscount);
+    const quote = {
+      ...baseQuote,
+      priceRub,
+      discountRub: baseQuote.basePriceRub - priceRub,
+      repeatBuyerDiscountRub: appliedDiscount,
+      availableRepeatBuyerDiscountRub: claims.availableRepeatBuyerDiscountRub
+    };
+    if (claims.promo !== quote.codes.join(' ') || claims.priceRub !== quote.priceRub ||
+        claims.repeatBuyerDiscountRub !== quote.repeatBuyerDiscountRub ||
+        claims.discountRub !== quote.discountRub) return null;
     return {
       quote,
-      repeatBuyerCount: claims.repeatBuyerCount,
       repeatBuyerHistoryStatus: claims.repeatBuyerHistoryStatus
     };
   } catch {
@@ -174,10 +190,14 @@ export function createCheckout(
   buyerEmail,
   promoInput = '',
   buyerName,
-  repeatBuyerCount = 0
+  repeatBuyerCount = 0,
+  lockedPriceRub
 ) {
   const product = PRODUCTS[tariff];
-  const cents = product && quotePrice(tariff, promoInput, repeatBuyerCount).priceRub * 100;
+  const priceRub = lockedPriceRub === undefined
+    ? product && quotePrice(tariff, promoInput, repeatBuyerCount).priceRub
+    : Number.isSafeInteger(lockedPriceRub) && lockedPriceRub > 0 ? lockedPriceRub : null;
+  const cents = priceRub && priceRub * 100;
   if (!cents || !key) return null;
   const email = buyerEmail === undefined ? null : normalizedEmail(buyerEmail);
   if (buyerEmail !== undefined && !email) return null;
