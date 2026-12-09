@@ -23,6 +23,7 @@ import {HISTORY_SCHEMA,createPaymentHistory} from './payment-history.mjs';
 import {MAIL_MONITOR_SCHEMA,pollMailStatuses,notifyMailAttention} from './mail-monitor.mjs';
 import {PRODAMUS_MAIL_SCHEMA,PLATFORM_ACCESS_NOTICE,prodamusDeliveryMode,saveProdamusMailOrder,getProdamusMailOrder,fulfillProdamusMailOrder} from './prodamus-mail.mjs';
 import {AccountDeletionError,deleteMemberAccount} from './account-deletion.mjs';
+import {lookupRepeatBuyerCount,RepeatBuyerHistoryUnavailableError} from './repeat-buyer-discounts.mjs';
 
 const {Pool}=pg;
 const scryptAsync=promisify(crypto.scrypt);
@@ -35,6 +36,7 @@ const PUBLIC_URL=(process.env.PUBLIC_URL||'').replace(/\/$/,'');
 const SESSION_DAYS=Number(process.env.SESSION_DAYS||30);
 const COOKIE_SECURE=process.env.COOKIE_SECURE!=='false'&&process.env.NODE_ENV==='production';
 const SALES_ORIGINS=(process.env.SALES_ORIGINS||'https://sales-club-fabrika-zagotovok-kozlovheritage.onreza.app').split(',').map(x=>x.trim()).filter(Boolean);
+const repeatBuyerDiscountsEnabled=process.env.REPEAT_BUYER_DISCOUNTS_ENABLED==='true';
 const pool=new Pool({connectionString:process.env.DATABASE_URL,ssl:process.env.PGSSL==='false'?false:{rejectUnauthorized:false}});
 const historyStore=createPaymentHistory(pool);
 if(!process.env.DATABASE_URL)throw new Error('DATABASE_URL is required');
@@ -102,6 +104,8 @@ const schema=[
   "ALTER TABLE club_users ADD COLUMN IF NOT EXISTS credential_claimed_at TIMESTAMPTZ",
   "CREATE TABLE IF NOT EXISTS club_checkout_orders (order_id TEXT PRIMARY KEY, buyer_email TEXT NOT NULL, buyer_name TEXT NOT NULL, created_at TIMESTAMPTZ NOT NULL DEFAULT now())",
   "CREATE TABLE IF NOT EXISTS club_login_diagnostics (incident TEXT PRIMARY KEY, metadata JSONB NOT NULL, created_at TIMESTAMPTZ NOT NULL DEFAULT now())",
+  "CREATE TABLE IF NOT EXISTS club_repeat_buyer_discount_eligibility (email_hash CHAR(64) PRIMARY KEY, collection_count SMALLINT NOT NULL CHECK (collection_count BETWEEN 1 AND 4), imported_at TIMESTAMPTZ NOT NULL DEFAULT now())",
+  "CREATE TABLE IF NOT EXISTS club_repeat_buyer_discount_imports (id SMALLINT PRIMARY KEY CHECK (id = 1), record_count INTEGER NOT NULL CHECK (record_count > 0), source_sha256 CHAR(64) NOT NULL, period_start DATE NOT NULL, period_end DATE NOT NULL, imported_at TIMESTAMPTZ NOT NULL DEFAULT now())",
   "UPDATE club_users SET access_until=NULL WHERE tariff='premium' AND status='active' AND access_until IS NOT NULL"
 ];
 function normalizeEmail(value){return String(value||'').trim().toLowerCase();}
@@ -200,6 +204,49 @@ app.use('/api/checkout',(req,res,next)=>{
   next();
 });
 app.use('/api/checkout',rejectClosedSales);
+const checkoutQuoteRateLimits=new Map();
+function allowCheckoutQuote(req){
+  const now=Date.now();
+  if(checkoutQuoteRateLimits.size>10000){
+    for(const [key,value] of checkoutQuoteRateLimits)if(value.expiresAt<=now)checkoutQuoteRateLimits.delete(key);
+    if(checkoutQuoteRateLimits.size>10000)checkoutQuoteRateLimits.clear();
+  }
+  const key=req.ip||req.socket.remoteAddress||'unknown';
+  const current=checkoutQuoteRateLimits.get(key);
+  if(!current||current.expiresAt<=now){
+    checkoutQuoteRateLimits.set(key,{count:1,expiresAt:now+60000});
+    return true;
+  }
+  if(current.count>=60)return false;
+  current.count+=1;
+  return true;
+}
+app.post('/api/checkout/quote',async(req,res,next)=>{
+  res.set('Cache-Control','no-store');
+  if(!allowCheckoutQuote(req))return res.status(429).json({message:'Слишком много проверок цены. Повторите через минуту.'});
+  const tariff=req.body?.tariff;
+  if(tariff!=='basic'&&tariff!=='premium')return res.status(400).json({message:'Неизвестный тариф'});
+  const email=normalizeEmail(req.body?.email);
+  if(email.length>254||!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email))return res.status(400).json({message:'Укажите корректный email'});
+  let repeatBuyerCount;
+  try{
+    repeatBuyerCount=await lookupRepeatBuyerCount(pool,email,process.env.AUTH_CREDENTIAL_KEY,repeatBuyerDiscountsEnabled);
+  }catch(error){
+    if(error instanceof RepeatBuyerHistoryUnavailableError)return res.status(503).json({message:error.message});
+    return next(error);
+  }
+  try{
+    const quote=quotePrice(tariff,req.body?.promo??'',repeatBuyerCount);
+    return res.json({
+      basePriceRub:quote.basePriceRub,
+      discountRub:quote.discountRub,
+      repeatBuyerDiscountRub:quote.repeatBuyerDiscountRub,
+      priceRub:quote.priceRub
+    });
+  }catch(error){
+    return res.status(400).json({message:error.message});
+  }
+});
 app.post('/api/checkout/session',async(req,res,next)=>{
   let checkoutProvider;
   try{checkoutProvider=await adminStore.activeCheckoutProvider();}catch(error){return next(error);}
@@ -211,8 +258,15 @@ app.post('/api/checkout/session',async(req,res,next)=>{
   if(email.length>254||!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email))return res.status(400).json({message:'Укажите email для письма с доступом'});
   const buyerName=tariff==='premium'?normalizeBuyerName(req.body?.buyerName):null;
   if(tariff==='premium'&&!buyerName)return res.status(400).json({message:'Укажите имя и фамилию'});
+  let repeatBuyerCount;
+  try{
+    repeatBuyerCount=await lookupRepeatBuyerCount(pool,email,process.env.AUTH_CREDENTIAL_KEY,repeatBuyerDiscountsEnabled);
+  }catch(error){
+    if(error instanceof RepeatBuyerHistoryUnavailableError)return res.status(503).json({message:error.message});
+    return next(error);
+  }
   let quote;
-  try{quote=quotePrice(tariff,req.body?.promo??'');}
+  try{quote=quotePrice(tariff,req.body?.promo??'',repeatBuyerCount);}
   catch(error){return res.status(400).json({message:error.message});}
   let consents;
   try{consents=validateCheckoutConsents(req.body?.consents);}
@@ -225,7 +279,7 @@ app.post('/api/checkout/session',async(req,res,next)=>{
       const existing=await pool.query("SELECT 1 FROM club_users WHERE (email=$1 OR login_email=$1) AND password_hash IS NOT NULL LIMIT 1",[email]);
       if(existing.rowCount)return res.status(409).json({message:'У вас уже есть доступ по этому email. Войдите в клуб или обратитесь в службу заботы, если забыли пароль.'});
     }
-    const checkout=createCheckout(tariff,process.env.AUTH_CREDENTIAL_KEY,process.env,email,quote.codes.join(' '),tariff==='premium'?buyerName:undefined);
+    const checkout=createCheckout(tariff,process.env.AUTH_CREDENTIAL_KEY,process.env,email,quote.codes.join(' '),tariff==='premium'?buyerName:undefined,repeatBuyerCount);
     if(!checkout)return res.status(503).json({message:'Оплата пока недоступна'});
     {
       const client=await pool.connect();
