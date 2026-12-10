@@ -31,8 +31,8 @@ test('Prodamus access: safe default, invalid mode and missing mail config fail c
     PRODAMUS_ACCESS_WORKER_ENABLED:'false',AUTH_EMAIL_PROVIDER:'notisend',NOTISEND_API_KEY:'synthetic',AUTH_FROM_EMAIL:'care@example.test'}));
 });
 
-test('signed Prodamus success redeems a reserved wheel coupon in the payment transaction',async()=>{
-  const state={payments:new Map(),redemptions:0,commits:0,rollbacks:0};
+test('signed Prodamus success redeems coupon and preserves confirmed acquiring currency',async()=>{
+  const state={payments:new Map(),redemptions:0,commits:0,rollbacks:0,currencies:[]};
   const client={
     release(){},
     async query(sql,args=[]){
@@ -51,18 +51,27 @@ test('signed Prodamus success redeems a reserved wheel coupon in the payment tra
       }
       if(sql.startsWith('SELECT 1 FROM club_webhook_events'))return {rows:[],rowCount:0};
       if(sql.startsWith('INSERT INTO club_cp_payments'))state.payments.set(args[0],args[1]);
+      if(sql.startsWith('INSERT INTO club_cp_payment_events'))state.currencies.push(args[5]);
       return {rows:[],rowCount:1};
     }
   };
   const pool={connect:async()=>client};
-  const payload={order_id:'provider-payment-1',customer_email:'buyer@example.org',sum:'5490.00'};
+  const payload={order_id:'provider-payment-1',customer_email:'buyer@example.org',sum:'5490.00',currency:'byn'};
   const redeem=async()=>{state.redemptions++;};
   await fulfillProdamusMailOrder(pool,'paid-wheel-coupon-order',payload,{redeemWheelCoupons:redeem});
   assert.equal(state.redemptions,1);
   assert.equal(state.commits,1);
+  assert.deepEqual(state.currencies,['BYN']);
   await fulfillProdamusMailOrder(pool,'paid-wheel-coupon-order',payload,{redeemWheelCoupons:redeem});
   assert.equal(state.redemptions,2); // The real helper returns false for an already redeemed coupon.
   assert.equal(state.commits,2);
+});
+
+test('Prodamus fulfillment rejects unrecognized currency codes',async()=>{
+  await assert.rejects(fulfillProdamusMailOrder({},'paid-wheel-coupon-order',{
+    order_id:'provider-payment-unknown-currency',customer_email:'buyer@example.org',
+    sum:'5490.00',currency:'XYZ'
+  },{grantPremium:async()=>({})}),error=>error.status===422);
 });
 
 test('Prodamus coupon redemption failure rolls back webhook fulfillment',async()=>{

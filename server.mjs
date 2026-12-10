@@ -609,11 +609,32 @@ app.post('/api/webhooks/prodamus',upload.any(),async(req,res,next)=>{
     const paymentStatus=String(payload.payment_status||'').toLowerCase();
     const checkout=identifyCheckout(payload,process.env.AUTH_CREDENTIAL_KEY);
     if(checkout.kind==='external')return res.status(200).send('ok');
-    if(checkout.kind==='invalid')return res.status(422).send('Unexpected site order');
+    if(checkout.kind==='invalid'){
+      const rejectedOrder=String(payload.order_num||payload.order_id||'').trim();
+      console.warn('CLUB_PRODAMUS_CHECKOUT_REJECTED',JSON.stringify({
+        reason:checkout.reason||'invalid',
+        orderTag:/^fz[234]-/.test(rejectedOrder)?sha256(rejectedOrder).slice(0,12):'none'
+      }));
+      return res.status(422).send('Unexpected site order');
+    }
     const email=normalizeEmail(payload.customer_email);
     const orderId=String(payload.order_num||payload.order_id||'').trim();
     if(!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)||!orderId)return res.status(422).send('customer_email and order_id are required');
     const platformOrder=mailRuntimeEnabled?await getProdamusMailOrder(pool,orderId):null;
+    if(platformOrder&&platformOrder.buyer_email!==email){
+      console.warn('CLUB_PRODAMUS_CHECKOUT_REJECTED',JSON.stringify({
+        reason:'saved_email_binding',
+        orderTag:sha256(orderId).slice(0,12)
+      }));
+      return res.status(422).send('Payment recipient does not match the saved order');
+    }
+    if(platformOrder&&Number(platformOrder.amount_cents)!==cents(payload.sum)){
+      console.warn('CLUB_PRODAMUS_CHECKOUT_REJECTED',JSON.stringify({
+        reason:'saved_payment_total',
+        orderTag:sha256(orderId).slice(0,12)
+      }));
+      return res.status(422).send('Payment total does not match the saved order');
+    }
     if(paymentStatus!=='success'){
       if(platformOrder){
         if(platformOrder.buyer_email!==email||Number(platformOrder.amount_cents)!==cents(payload.sum))
@@ -625,6 +646,14 @@ app.post('/api/webhooks/prodamus',upload.any(),async(req,res,next)=>{
           eventTime:String(payload.date||'')});
       }
       return res.status(200).send('ok');
+    }
+    const paymentCurrency=String(payload.currency||'rub').trim().toUpperCase();
+    if(!['RUB','EUR','BYN','USD'].includes(paymentCurrency)){
+      console.warn('CLUB_PRODAMUS_CHECKOUT_REJECTED',JSON.stringify({
+        reason:'unsupported_currency',
+        orderTag:sha256(orderId).slice(0,12)
+      }));
+      return res.status(422).send('Unsupported payment currency');
     }
     let savedName=null;
     if(checkout.requiresSavedName){

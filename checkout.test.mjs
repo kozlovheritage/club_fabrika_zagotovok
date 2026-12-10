@@ -9,10 +9,6 @@ test('each promotion has the agreed standalone price; only SKIDKA1C can repeat',
   const prices = [
     ['', 8490, 6990],
     ['FRIENDSFABRIKA1', 6790, 5990],
-    ['FABRIKA1R', 3890, 2890],
-    ['FABRIKA1B', 4500, 3500],
-    ['FABRIKA2Pr', 1690, 1490],
-    ['FABRIKAB2P', 2390, 1490],
     ['SKIDKA1C', 5690, 4990],
     ['SKIDKA1C SKIDKA1C', 5690, 4990]
   ];
@@ -28,7 +24,7 @@ test('each promotion has the agreed standalone price; only SKIDKA1C can repeat',
       }, key).kind, 'site');
     }
   }
-  for (const input of ['CLUBB3 SKIDKA1C', 'FABRIKA1B FABRIKA2Pr', 'SKIDKA1C SKIDKA1C SKIDKA1C', 'CLUBB3 CLUBB3', 'UNKNOWN']) {
+  for (const input of ['CLUBB3 SKIDKA1C', 'FABRIKA1B FABRIKA2Pr', 'FABRIKA1R', 'FABRIKA1B', 'FABRIKA2Pr', 'FABRIKAB2P', 'SKIDKA1C SKIDKA1C SKIDKA1C', 'CLUBB3 CLUBB3', 'UNKNOWN']) {
     assert.throws(() => quotePrice('basic', input), /промокод|суммировать|кодов/i, input);
   }
 });
@@ -46,7 +42,7 @@ test('friends promotion normalizes input, cannot stack, and preserves signed ord
         products: order.products, sum: order.products[0].price
       }, key).kind, 'site');
     }
-    for (const input of ['FRIENDSFABRIKA1 FRIENDSFABRIKA1', 'FRIENDSFABRIKA1 SKIDKA1C', 'FABRIKA1R FRIENDSFABRIKA1']) {
+    for (const input of ['FRIENDSFABRIKA1 FRIENDSFABRIKA1', 'FRIENDSFABRIKA1 SKIDKA1C', 'B2FABRIKAP FRIENDSFABRIKA1']) {
       assert.throws(() => quotePrice(tariff, input), /суммировать/i);
     }
   }
@@ -54,7 +50,8 @@ test('friends promotion normalizes input, cannot stack, and preserves signed ord
 
 test('retired CLUBB3 cannot quote a price or create a new checkout for either tariff', () => {
   for (const tariff of ['basic', 'premium']) {
-    for (const input of ['CLUBB3', 'clubb3', '  CLUBB3  ', 'CLUBB3 SKIDKA1C', 'FABRIKA1R,CLUBB3']) {
+    for (const input of ['CLUBB3', 'clubb3', '  CLUBB3  ', 'CLUBB3 SKIDKA1C', 'FABRIKA1R,CLUBB3',
+      'FABRIKA1R', 'FABRIKA1B', 'FABRIKA2Pr', 'FABRIKAB2P']) {
       assert.throws(() => quotePrice(tariff, input), /Промокод не найден/, input);
       assert.throws(() => createCheckout(tariff, key, env, 'buyer@example.org', input), /Промокод не найден/, input);
     }
@@ -67,7 +64,7 @@ test('collection code normalizes input and keeps one fixed price without extra r
     for (const input of ['skidka1c SKIDKA1C', 'SKIDKA1C,skidka1c', 'SKIDKA1C;SKIDKA1C']) {
       assert.equal(quotePrice(tariff, input).discountRub, second);
     }
-    for (const input of ['SKIDKA1C FABRIKA1R', 'FABRIKAB2P SKIDKA1C', 'SKIDKA1C SKIDKA1C SKIDKA1C']) {
+    for (const input of ['SKIDKA1C B2FABRIKAP', 'FABRIKA2PRR SKIDKA1C', 'SKIDKA1C SKIDKA1C SKIDKA1C']) {
       assert.throws(() => quotePrice(tariff, input));
     }
   }
@@ -132,8 +129,8 @@ test('one wheel coupon stacks with purchase history on either tariff, but not a 
   assert.equal(historyOnly.priceRub, 6000);
   assert.equal(historyOnly.repeatBuyerDiscountRub, 2490);
 
-  const manualPromo = quotePrice('premium', 'FABRIKA1R', 4, [2000]);
-  assert.equal(manualPromo.priceRub, 3890);
+  const manualPromo = quotePrice('premium', 'B2FABRIKAP', 4, [2000]);
+  assert.equal(manualPromo.priceRub, 3800);
   assert.equal(manualPromo.discountSource, 'promo');
   assert.equal(manualPromo.wheelCouponDiscountRub, 0);
   assert.equal(manualPromo.repeatBuyerDiscountRub, 0);
@@ -254,14 +251,14 @@ test('unavailable purchase history signs a no-history price instead of blocking 
 });
 
 for (const tariff of ['basic', 'premium']) {
-  test(`${tariff}: only the expected paid product is accepted`, () => {
+  test(`${tariff}: signed paid order validates amount without trusting provider product copy`, () => {
     const order = createCheckout(tariff, key, env);
     assert.ok(order);
     const notification = {order_id: '300155', order_num: order.order_id, products: order.products, sum: order.products[0].price};
     assert.deepEqual(identifyCheckout(notification, key), {kind: 'site', tariff});
     assert.deepEqual(identifyCheckout(notification, key, {BASIC_PRICE_RUB: '9900', PREMIUM_PRICE_RUB: '9900'}), {kind: 'site', tariff});
     assert.equal(identifyCheckout({...notification, sum: '1.00'}, key, env).kind, 'invalid');
-    assert.equal(identifyCheckout({...notification, products: [{...order.products[0], name: 'Other'}]}, key, env).kind, 'invalid');
+    assert.equal(identifyCheckout({...notification, products: [{...order.products[0], name: 'Other'}]}, key, env).kind, 'site');
     assert.equal(identifyCheckout({...notification, products: [{...order.products[0], price: '1.00'}]}, key, env).kind, 'invalid');
     assert.equal(identifyCheckout({...notification, order_num: order.order_id.slice(0, -1) + (order.order_id.endsWith('0') ? '1' : '0')}, key, env).kind, 'invalid');
   });
@@ -285,7 +282,7 @@ for (const tariff of ['basic', 'premium']) {
     });
     assert.equal(identifyCheckout({...paid, customer_email: 'other@example.org'}, key).kind, 'invalid');
     assert.equal(identifyCheckout({...paid, sum: '1.00'}, key).kind, 'invalid');
-    assert.equal(identifyCheckout({...paid, products: [{...order.products[0], name: 'Other'}]}, key).kind, 'invalid');
+    assert.equal(identifyCheckout({...paid, products: [{...order.products[0], name: 'Other'}]}, key).kind, 'site');
     assert.equal(identifyCheckout({...paid, order_num: order.order_id.slice(0, -1) + (order.order_id.endsWith('0') ? '1' : '0')}, key).kind, 'invalid');
   });
 }

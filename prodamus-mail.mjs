@@ -41,6 +41,9 @@ const eventKey=(provider,id)=>crypto.createHash('sha256').update(provider+':'+id
 export async function fulfillProdamusMailOrder(pool,orderId,payload,{grantPremium,redeemWheelCoupons=async()=>{}}){
   const providerId=String(payload.order_id||'');
   if(!/^[A-Za-z0-9_-]{1,100}$/.test(providerId))throw new CloudPaymentsError('Неизвестный номер платежа',422);
+  const currency=String(payload.currency||'rub').trim().toUpperCase();
+  if(!['RUB','EUR','BYN','USD'].includes(currency))
+    throw new CloudPaymentsError('Неизвестная валюта платежа',422);
   const transactionId='prodamus:'+providerId;
   const client=await pool.connect();
   try{
@@ -73,8 +76,9 @@ export async function fulfillProdamusMailOrder(pool,orderId,payload,{grantPremiu
     await client.query('INSERT INTO club_cp_payments(transaction_id,order_id,outcome) VALUES($1,$2,$3)',[transactionId,orderId,outcome]);
     await client.query(`INSERT INTO club_cp_payment_events
       (event_id,order_id,payment_provider,event_type,provider_status,transaction_id,amount_cents,currency)
-      VALUES($1,$2,'prodamus','pay',$3,$4,$5,'RUB') ON CONFLICT(event_id) DO NOTHING`,
-    [eventKey('prodamus-payment',providerId),orderId,outcome==='duplicate'?'duplicate':'completed',providerId,order.amount_cents]);
+      VALUES($1,$2,'prodamus','pay',$3,$4,$5,$6) ON CONFLICT(event_id) DO NOTHING`,
+    [eventKey('prodamus-payment',providerId),orderId,outcome==='duplicate'?'duplicate':'completed',
+      providerId,order.amount_cents,currency]);
     if(outcome==='fulfilled'){
       await client.query(`INSERT INTO club_webhook_events(event_id,payload) VALUES($1,$2::jsonb)`,
         [eventKey('prodamus',orderId),JSON.stringify({source:'site',tariff:order.tariff,

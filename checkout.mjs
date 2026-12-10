@@ -291,27 +291,30 @@ export function createCheckout(
 
 export function identifyCheckout(payload, key) {
   // Prodamus calls its own payment ID "order_id"; the merchant's ID is "order_num".
+  const invalid = reason => ({kind: 'invalid', reason});
   const orderId = String(payload.order_num || payload.order_id || '');
   if (!orderId.startsWith('fz')) return {kind: 'external'};
   const v4 = /^(fz4-([bp])-([1-9]\d{2,8})-([0-9a-f]{16})-[0-9a-f]{24})-([0-9a-f]{24})$/.exec(orderId);
   const v3 = !v4 && /^(fz3-([bp])-([1-9]\d{2,8})-([0-9a-f]{16})-[0-9a-f]{24})-([0-9a-f]{24})$/.exec(orderId);
   const v2 = !v4 && !v3 && /^(fz2-([bp])-([1-9]\d{2,8})-[0-9a-f]{24})-([0-9a-f]{24})$/.exec(orderId);
   const match = v4 || v3 || v2;
-  if (!match || !key) return {kind: 'invalid'};
+  if (!match || !key) return invalid('order_reference');
   const expected = orderSignature(match[1], key);
   const signature = (v4 || v3) ? match[5] : match[4];
-  if (!crypto.timingSafeEqual(Buffer.from(signature, 'hex'), Buffer.from(expected, 'hex'))) return {kind: 'invalid'};
+  if (!crypto.timingSafeEqual(Buffer.from(signature, 'hex'), Buffer.from(expected, 'hex'))) return invalid('order_signature');
   const email = (v4 || v3) && normalizedEmail(payload.customer_email);
-  if ((v4 || v3) && (!email || emailTag(email, key) !== match[4])) return {kind: 'invalid'};
+  if ((v4 || v3) && (!email || emailTag(email, key) !== match[4])) return invalid('email_binding');
   const tariff = match[2] === 'b' ? 'basic' : 'premium';
   const cents = Number(match[3]);
   const rawProducts = payload.products;
   const products = Array.isArray(rawProducts) ? rawProducts : rawProducts && typeof rawProducts === 'object' ? Object.values(rawProducts) : [];
-  if (!Number.isSafeInteger(cents) || products.length !== 1 ||
-      String(products[0]?.name ?? '') !== PRODUCTS[tariff].name ||
-      priceCents(products[0]?.price) !== cents ||
-      String(products[0]?.quantity ?? '') !== '1' ||
-      priceCents(payload.sum) !== cents) return {kind: 'invalid'};
+  if (!Number.isSafeInteger(cents) || products.length !== 1) return invalid('product_count');
+  // Product labels can vary across Prodamus acquiring methods. The signed
+  // merchant order fixes tariff and price; validate quantity and exact total,
+  // then fulfill from the server's saved order rather than provider copy.
+  if (priceCents(products[0]?.price) !== cents ||
+      String(products[0]?.quantity ?? '') !== '1') return invalid('product_amount');
+  if (priceCents(payload.sum) !== cents) return invalid('payment_total');
   return v4 ? {kind: 'site', tariff, orderId, email, requiresSavedName: true} :
     v3 ? {kind: 'site', tariff, orderId, email} : {kind: 'site', tariff};
 }
