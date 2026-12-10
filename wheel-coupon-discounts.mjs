@@ -5,7 +5,7 @@ export const WHEEL_COUPON_DISCOUNTS = Object.freeze({
   coupon_1000: 1000,
   coupon_2000: 2000
 });
-export const MAX_WHEEL_COUPON_DISCOUNT_RUB = 4490;
+export const MAX_PERSONAL_DISCOUNT_RUB = 4490;
 
 export class WheelCouponReservationError extends Error {
   constructor() {
@@ -40,7 +40,7 @@ export function wheelCouponNameTag(value, key) {
 }
 
 export function normalizeWheelCouponValues(values) {
-  if (!Array.isArray(values) || values.length > 2 ||
+  if (!Array.isArray(values) || values.length > 1 ||
       values.some((value) => ![1000, 2000].includes(Number(value)))) {
     throw new Error('Invalid wheel coupon values.');
   }
@@ -52,10 +52,7 @@ export function normalizeWheelCouponValues(values) {
 }
 
 export function wheelCouponDiscountForValues(values) {
-  return Math.min(
-    normalizeWheelCouponValues(values).reduce((total, value) => total + value, 0),
-    MAX_WHEEL_COUPON_DISCOUNT_RUB
-  );
+  return normalizeWheelCouponValues(values).reduce((total, value) => total + value, 0);
 }
 
 export async function lookupWheelCouponQuote(pool, email, key, {
@@ -94,11 +91,14 @@ export async function lookupWheelCouponQuote(pool, email, key, {
       `SELECT coupon_value
          FROM club_wheel_coupon_eligibility
         WHERE email_hash=$1 AND redeemed_at IS NULL AND reserved_order_id IS NULL
-        ORDER BY coupon_value`,
+        ORDER BY coupon_value DESC
+        LIMIT 1`,
       [emailHash]
     );
     return {
-      couponValues: normalizeWheelCouponValues(result.rows.map((row) => Number(row.coupon_value))),
+      couponValues: normalizeWheelCouponValues(
+        result.rows.slice(0, 1).map((row) => Number(row.coupon_value))
+      ),
       reservedOrderId: null,
       status: 'checked'
     };
@@ -241,6 +241,7 @@ export function buildWheelCouponRecords(csv, wheelOrders, key) {
     unmatchedCouponAwards: 0,
     conflictingCouponAwards: 0,
     duplicateSameValueAwards: 0,
+    duplicateCouponAwardsIgnored: 0,
     eligibleEmails: 0,
     coupon1000: 0,
     coupon2000: 0,
@@ -291,12 +292,19 @@ export function buildWheelCouponRecords(csv, wheelOrders, key) {
   }
 
   const records = [];
+  const suppressedRecords = [];
   for (const [email, values] of byEmail) {
     const emailHash = wheelCouponEmailHash(email, key);
-    for (const [value, sourceOrderHash] of [...values.entries()].sort(([left], [right]) => left - right)) {
-      records.push([emailHash, value, sourceOrderHash]);
-      if (value === 1000) summary.coupon1000 += 1;
-      if (value === 2000) summary.coupon2000 += 1;
+    const retainedValue = values.has(2000) ? 2000 : 1000;
+    const retainedSourceOrderHash = values.get(retainedValue);
+    records.push([emailHash, retainedValue, retainedSourceOrderHash]);
+    if (retainedValue === 1000) summary.coupon1000 += 1;
+    if (retainedValue === 2000) summary.coupon2000 += 1;
+    if (values.size > 1) {
+      summary.duplicateCouponAwardsIgnored += values.size - 1;
+      for (const [value, sourceOrderHash] of values) {
+        if (value !== retainedValue) suppressedRecords.push([emailHash, value, sourceOrderHash]);
+      }
     }
     if (values.has(1000) && values.has(2000)) summary.emailsWithBoth += 1;
   }
@@ -305,7 +313,44 @@ export function buildWheelCouponRecords(csv, wheelOrders, key) {
   summary.eligibleEmails = byEmail.size;
   return {
     records,
+    suppressedRecords,
     summary,
     sourceDigest: createHash('sha256').update(JSON.stringify(records)).digest('hex')
   };
+}
+
+export function planWheelCouponEntitlementRepair(currentRows, records, suppressedRecords) {
+  if (!Array.isArray(currentRows) || !Array.isArray(records) || !Array.isArray(suppressedRecords)) {
+    throw new Error('Wheel coupon repair inputs must be arrays.');
+  }
+  const expected = new Map();
+  for (const [emailHash, value, sourceOrderHash] of [...records, ...suppressedRecords]) {
+    const key = `${emailHash}:${value}`;
+    if (expected.has(key)) throw new Error('The source contains duplicate coupon rows.');
+    expected.set(key, sourceOrderHash);
+  }
+  const current = new Map();
+  for (const row of currentRows) {
+    const emailHash = String(row.email_hash ?? '').trim();
+    const sourceOrderHash = String(row.source_order_hash ?? '').trim();
+    const value = Number(row.coupon_value);
+    const key = `${emailHash}:${value}`;
+    if (!/^[0-9a-f]{64}$/u.test(emailHash) ||
+        !/^[0-9a-f]{64}$/u.test(sourceOrderHash) ||
+        ![1000, 2000].includes(value) || current.has(key)) {
+      throw new Error('Production coupon rows do not match the expected source.');
+    }
+    current.set(key, sourceOrderHash);
+  }
+  if (current.size !== expected.size ||
+      [...expected].some(([key, sourceHash]) => current.get(key) !== sourceHash)) {
+    throw new Error('Production coupon rows do not match the expected source.');
+  }
+  for (const [emailHash, value] of suppressedRecords) {
+    if (value !== 1000 || !records.some(([recordEmailHash, retainedValue]) =>
+      recordEmailHash === emailHash && retainedValue === 2000)) {
+      throw new Error('The repair would not preserve the highest coupon.');
+    }
+  }
+  return suppressedRecords;
 }

@@ -7,17 +7,18 @@ const [paylistPath, wheelOrdersPath] = paths;
 const apply = flags.has('--apply');
 const confirmedProduction = flags.has('--confirmed-production');
 
-function summaryLine(summary) {
+function summaryLine(summary, recordCount) {
   return JSON.stringify({
     paidCouponAwards: summary.paidCouponAwards,
     returnedCouponAwards: summary.returnedCouponAwards,
     unmatchedCouponAwards: summary.unmatchedCouponAwards,
     conflictingCouponAwards: summary.conflictingCouponAwards,
     duplicateSameValueAwards: summary.duplicateSameValueAwards,
+    duplicateCouponAwardsIgnored: summary.duplicateCouponAwardsIgnored,
     eligibleEmails: summary.eligibleEmails,
+    eligibleRecords: recordCount,
     coupon1000: summary.coupon1000,
-    coupon2000: summary.coupon2000,
-    emailsWithBoth: summary.emailsWithBoth
+    coupon2000: summary.coupon2000
   });
 }
 
@@ -28,7 +29,7 @@ async function main() {
   if (apply && !confirmedProduction) {
     throw new Error('A database write requires both --apply and --confirmed-production.');
   }
-  if (process.env.NODE_ENV === 'production' && !confirmedProduction) {
+  if (apply && process.env.NODE_ENV === 'production' && !confirmedProduction) {
     throw new Error('Refusing a production import without --confirmed-production.');
   }
 
@@ -43,7 +44,7 @@ async function main() {
     wheelOrders,
     process.env.AUTH_CREDENTIAL_KEY
   );
-  process.stdout.write(`Dry run: ${summaryLine(summary)}\n`);
+  process.stdout.write(`Dry run: ${summaryLine(summary, records.length)}\n`);
   if (summary.unmatchedCouponAwards || summary.conflictingCouponAwards ||
       summary.duplicateSameValueAwards || !records.length) {
     throw new Error('The source contains unmatched or ambiguous coupon records. No data was imported.');

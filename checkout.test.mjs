@@ -110,55 +110,63 @@ test('repeat-buyer discounts subtract from the selected tariff and stay standalo
   }
 });
 
-test('wheel coupons auto-apply to either tariff and only stack with each other', () => {
-  for (const [tariff, basePrice, expectedPairPrice] of [
-    ['premium', 8490, 5490],
-    ['basic', 6990, 3990]
-  ]) {
-    const quote = quotePrice(tariff, '', 0, [2000, 1000]);
-    assert.equal(quote.basePriceRub, basePrice);
-    assert.equal(quote.priceRub, expectedPairPrice);
-    assert.equal(quote.wheelCouponDiscountRub, 3000);
-    assert.deepEqual(quote.wheelCouponValues, [1000, 2000]);
-    assert.equal(quote.discountRub, 3000);
-  }
-  const betterHistory = quotePrice('premium', '', 4, [2000]);
-  assert.equal(betterHistory.priceRub, 6000);
-  assert.equal(betterHistory.repeatBuyerDiscountRub, 2490);
-  assert.equal(betterHistory.wheelCouponDiscountRub, 0);
-  assert.deepEqual(betterHistory.wheelCouponValues, []);
+test('one wheel coupon stacks with purchase history on either tariff, but not a manual promo', () => {
+  const premium = quotePrice('premium', '', 4, [2000]);
+  assert.equal(premium.basePriceRub, 8490);
+  assert.equal(premium.priceRub, 4000);
+  assert.equal(premium.wheelCouponDiscountRub, 2000);
+  assert.equal(premium.repeatBuyerDiscountRub, 2490);
+  assert.equal(premium.discountRub, 4490);
+  assert.equal(premium.discountSource, 'combined');
+  assert.deepEqual(premium.wheelCouponValues, [2000]);
 
-  const manualPromo = quotePrice('premium', 'FABRIKA1R', 4, [1000, 2000]);
+  const basic = quotePrice('basic', '', 4, [1000]);
+  assert.equal(basic.basePriceRub, 6990);
+  assert.equal(basic.priceRub, 4990);
+  assert.equal(basic.wheelCouponDiscountRub, 1000);
+  assert.equal(basic.repeatBuyerDiscountRub, 1000);
+  assert.equal(basic.discountRub, 2000);
+  assert.equal(basic.discountSource, 'combined');
+
+  const historyOnly = quotePrice('premium', '', 4);
+  assert.equal(historyOnly.priceRub, 6000);
+  assert.equal(historyOnly.repeatBuyerDiscountRub, 2490);
+
+  const manualPromo = quotePrice('premium', 'FABRIKA1R', 4, [2000]);
   assert.equal(manualPromo.priceRub, 3890);
   assert.equal(manualPromo.discountSource, 'promo');
   assert.equal(manualPromo.wheelCouponDiscountRub, 0);
+  assert.equal(manualPromo.repeatBuyerDiscountRub, 0);
   assert.deepEqual(manualPromo.wheelCouponValues, []);
   assert.throws(() => quotePrice('basic', 'FORCLUBFZ3'));
   assert.throws(() => quotePrice('basic', 'FZCLUBB1R'));
+  assert.throws(() => quotePrice('basic', '', 0, [1000, 2000]));
 });
 
 test('signed quote locks wheel coupon values, history comparison, and a reserved retry order', () => {
   const now = 1_800_000_000_000;
   const checkout = createCheckout(
-    'premium', key, env, 'buyer@example.org', '', 'Анна Петрова', 0, 5490
+    'premium', key, env, 'buyer@example.org', '', 'Анна Петрова', 0, 5790
   );
   const quote = createCheckoutQuote({
     tariff: 'premium',
     buyerEmail: 'Buyer@Example.org',
     buyerName: 'Анна Петрова',
     repeatBuyerCount: 2,
-    wheelCouponValues: [2000, 1000],
+    wheelCouponValues: [2000],
     reservedOrderId: checkout.order_id
   }, key, now);
-  assert.equal(quote.priceRub, 5490);
-  assert.equal(quote.wheelCouponDiscountRub, 3000);
-  assert.equal(quote.repeatBuyerDiscountRub, 0);
+  assert.equal(quote.priceRub, 5790);
+  assert.equal(quote.wheelCouponDiscountRub, 2000);
+  assert.equal(quote.repeatBuyerDiscountRub, 700);
+  assert.equal(quote.discountRub, 2700);
+  assert.equal(quote.discountSource, 'combined');
   assert.equal(quote.availableRepeatBuyerDiscountRub, 700);
   const verified = verifyCheckoutQuote(quote.quoteToken, {
     tariff: 'premium', buyerEmail: 'buyer@example.org', buyerName: 'Анна Петрова', promoInput: ''
   }, key, now + 1000);
-  assert.equal(verified.quote.priceRub, 5490);
-  assert.deepEqual(verified.quote.wheelCouponValues, [1000, 2000]);
+  assert.equal(verified.quote.priceRub, 5790);
+  assert.deepEqual(verified.quote.wheelCouponValues, [2000]);
   assert.equal(verified.reservedOrderId, checkout.order_id);
 
   assert.equal(verifyCheckoutQuote(quote.quoteToken, {

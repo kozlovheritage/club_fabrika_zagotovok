@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import {repeatBuyerDiscountForCount} from './repeat-buyer-discounts.mjs';
-import {MAX_WHEEL_COUPON_DISCOUNT_RUB, normalizeWheelCouponValues, wheelCouponDiscountForValues, wheelCouponNameTag} from './wheel-coupon-discounts.mjs';
+import {MAX_PERSONAL_DISCOUNT_RUB, normalizeWheelCouponValues, wheelCouponDiscountForValues, wheelCouponNameTag} from './wheel-coupon-discounts.mjs';
 
 const PRODUCTS = {
   basic: {name: 'Клуб «Фабрика заготовок» — Базовый', code: 'b'},
@@ -65,23 +65,28 @@ function calculateQuote(tariff, promoInput, availableRepeatBuyerDiscountRub, whe
     }
   }
   const manualPromo = codes.length > 0;
-  const selectedWheelDiscountRub = !manualPromo && wheelCouponDiscountRub > availableRepeatBuyerDiscountRub
-    ? Math.min(wheelCouponDiscountRub, MAX_WHEEL_COUPON_DISCOUNT_RUB) : 0;
-  const repeatBuyerDiscountRub = !manualPromo && selectedWheelDiscountRub === 0
-    ? availableRepeatBuyerDiscountRub : 0;
+  const selectedWheelDiscountRub = manualPromo
+    ? 0
+    : wheelCouponDiscountRub;
+  const repeatBuyerDiscountRub = manualPromo ? 0 : availableRepeatBuyerDiscountRub;
+  const combinedDiscountRub = Math.min(
+    MAX_PERSONAL_DISCOUNT_RUB,
+    selectedWheelDiscountRub + repeatBuyerDiscountRub
+  );
   const priceRub = manualPromo
     ? promoPriceRub
-    : Math.max(1, basePriceRub - Math.max(selectedWheelDiscountRub, repeatBuyerDiscountRub));
+    : Math.max(1, basePriceRub - combinedDiscountRub);
   return {
     basePriceRub,
     priceRub,
-    discountRub: basePriceRub - priceRub,
+    discountRub: manualPromo ? basePriceRub - priceRub : combinedDiscountRub,
     repeatBuyerDiscountRub,
     availableRepeatBuyerDiscountRub,
     wheelCouponDiscountRub: selectedWheelDiscountRub,
     wheelCouponValues: selectedWheelDiscountRub ? coupons : [],
-    discountSource: manualPromo ? 'promo' : selectedWheelDiscountRub ? 'wheel' :
-      repeatBuyerDiscountRub ? 'history' : 'none',
+    discountSource: manualPromo ? 'promo' :
+      selectedWheelDiscountRub && repeatBuyerDiscountRub ? 'combined' :
+        selectedWheelDiscountRub ? 'wheel' : repeatBuyerDiscountRub ? 'history' : 'none',
     codes
   };
 }
