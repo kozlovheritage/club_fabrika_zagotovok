@@ -40,7 +40,7 @@ export const CLOUD_SCHEMA = [
 const eventDigest=(provider,type,transactionId,status,amountCents,eventTime='')=>
   crypto.createHash('sha256').update([provider,type,transactionId||'',status,amountCents??'',eventTime].join(':')).digest('hex');
 
-export function createCloudStore(pool, {test, grantPremium,receiptProvider=null}) {
+export function createCloudStore(pool, {test, grantPremium,receiptProvider=null,redeemWheelCoupons=async()=>{}}) {
   return {
     async saveOrder(checkout, tariff) {
       await pool.query(`INSERT INTO club_cp_orders
@@ -125,6 +125,7 @@ export function createCloudStore(pool, {test, grantPremium,receiptProvider=null}
           grant = await grantPremium(client, order);
           if (grant.review) outcome = 'review';
         }
+        if(!order.test_mode)await redeemWheelCoupons(client,orderId);
         await client.query('INSERT INTO club_cp_payments (transaction_id,order_id,outcome) VALUES ($1,$2,$3)',
           [transactionId,orderId,outcome]);
         await client.query(`INSERT INTO club_cp_payment_events

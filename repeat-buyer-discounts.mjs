@@ -1,10 +1,8 @@
 import {createHash, createHmac} from 'node:crypto';
 
 export const REPEAT_BUYER_DISCOUNTS = Object.freeze({
-  1: 500,
-  2: 700,
-  3: 1100,
-  4: 2490
+  premium: Object.freeze({1: 500, 2: 700, 3: 1100, 4: 2490}),
+  basic: Object.freeze({1: 500, 2: 500, 3: 1000, 4: 1000})
 });
 
 const SINGLE_COLLECTIONS = new Set([
@@ -37,12 +35,13 @@ export function repeatBuyerEmailHash(value, key) {
     .digest('hex');
 }
 
-export function repeatBuyerDiscountForCount(count) {
+export function repeatBuyerDiscountForCount(count, tariff = 'premium') {
   if (count === 0 || count === null || count === undefined) return 0;
-  if (!Number.isSafeInteger(count) || !Object.hasOwn(REPEAT_BUYER_DISCOUNTS, count)) {
+  const tiers = REPEAT_BUYER_DISCOUNTS[tariff];
+  if (!tiers || !Number.isSafeInteger(count) || !Object.hasOwn(tiers, count)) {
     throw new Error('Purchase count is outside the supported discount tiers.');
   }
-  return REPEAT_BUYER_DISCOUNTS[count];
+  return tiers[count];
 }
 
 export async function lookupRepeatBuyerCount(pool, email, key, enabled) {
@@ -62,7 +61,7 @@ export async function lookupRepeatBuyerCount(pool, email, key, enabled) {
   const count = row.collection_count === null || row.collection_count === undefined
     ? 0
     : Number(row.collection_count);
-  if (!Number.isSafeInteger(count) || (count !== 0 && !Object.hasOwn(REPEAT_BUYER_DISCOUNTS, count))) {
+  if (!Number.isSafeInteger(count) || (count !== 0 && (count < 1 || count > 4))) {
     throw new RepeatBuyerHistoryUnavailableError();
   }
   return count;
@@ -82,7 +81,7 @@ export async function lookupRepeatBuyerQuoteCount(pool, email, key, enabled) {
   }
 }
 
-function parseDelimitedCsv(source) {
+export function parseDelimitedCsv(source) {
   const rows = [];
   let row = [];
   let field = '';

@@ -21,8 +21,12 @@ const csvRow = (order, date, email, status, product) =>
 
 test('repeat-buyer tiers match the approved fixed discounts', () => {
   assert.deepEqual(
-    [1, 2, 3, 4].map(repeatBuyerDiscountForCount),
+    [1, 2, 3, 4].map((count) => repeatBuyerDiscountForCount(count)),
     [500, 700, 1100, 2490]
+  );
+  assert.deepEqual(
+    [1, 2, 3, 4].map((count) => repeatBuyerDiscountForCount(count, 'basic')),
+    [500, 500, 1000, 1000]
   );
   assert.equal(repeatBuyerDiscountForCount(0), 0);
   assert.throws(() => repeatBuyerDiscountForCount(5));

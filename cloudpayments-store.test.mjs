@@ -2,9 +2,10 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {createCloudStore,drainAccessMail} from './cloudpayments-store.mjs';
 
-function database({tariff='premium',testMode=false,legacy=false,grantError=false,review=false}={}){
+function database({tariff='premium',testMode=false,legacy=false,grantError=false,review=false,redeemError=false}={}){
   const state={order:{order_id:'synthetic-order',buyer_email:'test@example.test',
-    tariff,status:'pending',test_mode:testMode},payments:new Map(),events:[],mail:[],grants:0,commits:0,rollbacks:0};
+    tariff,status:'pending',test_mode:testMode},payments:new Map(),events:[],mail:[],grants:0,
+    redemptions:0,commits:0,rollbacks:0};
   const client={release(){},async query(sql,args=[]){
     if(sql==='BEGIN'||sql.includes('pg_advisory_xact_lock'))return {rows:[],rowCount:0};
     if(sql==='COMMIT'){state.commits++;return {rows:[]};}
@@ -28,6 +29,10 @@ function database({tariff='premium',testMode=false,legacy=false,grantError=false
   const store=createCloudStore(pool,{test:testMode,grantPremium:async()=>{
     state.grants++;if(grantError)throw new Error('hash failed');
     return review?{review:true}:{userKey:'order:synthetic-order',ciphertext:'encrypted-fixture'};
+  },redeemWheelCoupons:async(_client,orderId)=>{
+    assert.equal(orderId,'synthetic-order');
+    state.redemptions++;
+    if(redeemError)throw new Error('coupon redemption failed');
   }});
   return {state,store};
 }
@@ -35,8 +40,10 @@ test('duplicate payment notification creates exactly one grant and one outbox it
   const {state,store}=database();
   await store.fulfill('synthetic-order','123');await store.fulfill('synthetic-order','123');
   assert.equal(state.grants,1);assert.equal(state.mail.length,1);assert.equal(state.events.length,1);
+  assert.equal(state.redemptions,1);
   await store.fulfill('synthetic-order','456');
   assert.equal(state.grants,1);assert.equal(state.mail.length,1);assert.equal(state.outcome,'duplicate');
+  assert.equal(state.redemptions,2);
 });
 test('basic payment queues a Telegram email but never creates a platform account',async()=>{
   const {state,store}=database({tariff:'basic'});
@@ -49,6 +56,7 @@ test('test mode cannot grant real accounts, paid access markers or mail in a sha
   await store.fulfill('synthetic-order','123');
   assert.equal(state.grants,0);assert.equal(state.mail.length,0);assert.equal(state.events.length,0);
   assert.equal(state.outcome,'test');
+  assert.equal(state.redemptions,0);
 });
 test('existing Prodamus fulfillment is not granted or emailed again',async()=>{
   const {state,store}=database({legacy:true});
@@ -64,6 +72,14 @@ test('fulfillment failure rolls back and does not acknowledge a completed grant'
   const {state,store}=database({grantError:true});
   await assert.rejects(store.fulfill('synthetic-order','123'));
   assert.equal(state.rollbacks,1);assert.equal(state.commits,0);assert.equal(state.mail.length,0);
+});
+test('coupon redemption failure rolls back paid fulfillment for a retry',async()=>{
+  const {state,store}=database({redeemError:true});
+  await assert.rejects(store.fulfill('synthetic-order','123'),/coupon redemption failed/u);
+  assert.equal(state.redemptions,1);
+  assert.equal(state.rollbacks,1);
+  assert.equal(state.commits,0);
+  assert.equal(state.mail.length,0);
 });
 test('transaction cannot be silently rebound to a different order',async()=>{
   const {state,store}=database();state.payments.set('123','other-order');

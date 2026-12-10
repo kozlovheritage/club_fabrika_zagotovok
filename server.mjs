@@ -24,6 +24,15 @@ import {MAIL_MONITOR_SCHEMA,pollMailStatuses,notifyMailAttention} from './mail-m
 import {PRODAMUS_MAIL_SCHEMA,PLATFORM_ACCESS_NOTICE,prodamusDeliveryMode,saveProdamusMailOrder,getProdamusMailOrder,fulfillProdamusMailOrder} from './prodamus-mail.mjs';
 import {AccountDeletionError,deleteMemberAccount} from './account-deletion.mjs';
 import {lookupRepeatBuyerQuoteCount} from './repeat-buyer-discounts.mjs';
+import {
+  getReservedWheelCouponOrder,
+  lookupWheelCouponQuote,
+  redeemWheelCouponOrder,
+  reserveWheelCouponOrder,
+  wheelCouponEmailHash,
+  wheelCouponNameTag,
+  WheelCouponReservationError
+} from './wheel-coupon-discounts.mjs';
 import {createDatabaseHealthHandler} from './monitor-health.mjs';
 
 const {Pool}=pg;
@@ -75,6 +84,7 @@ const initialCheckoutProvider='prodamus';
 const cloudStore=createCloudStore(pool,{
   test:cloudConfig.test,
   receiptProvider:cloudConfig.receiptProvider,
+  redeemWheelCoupons:redeemWheelCouponOrder,
   async grantPremium(client,order){
     const userKey='order:'+order.order_id;
     const existing=await client.query('SELECT email,status FROM club_users WHERE email=$1 OR (login_email=$2 AND password_hash IS NOT NULL) FOR UPDATE',[userKey,order.buyer_email]);
@@ -107,6 +117,11 @@ const schema=[
   "CREATE TABLE IF NOT EXISTS club_login_diagnostics (incident TEXT PRIMARY KEY, metadata JSONB NOT NULL, created_at TIMESTAMPTZ NOT NULL DEFAULT now())",
   "CREATE TABLE IF NOT EXISTS club_repeat_buyer_discount_eligibility (email_hash CHAR(64) PRIMARY KEY, collection_count SMALLINT NOT NULL CHECK (collection_count BETWEEN 1 AND 4), imported_at TIMESTAMPTZ NOT NULL DEFAULT now())",
   "CREATE TABLE IF NOT EXISTS club_repeat_buyer_discount_imports (id SMALLINT PRIMARY KEY CHECK (id = 1), record_count INTEGER NOT NULL CHECK (record_count > 0), source_sha256 CHAR(64) NOT NULL, period_start DATE NOT NULL, period_end DATE NOT NULL, imported_at TIMESTAMPTZ NOT NULL DEFAULT now())",
+  "CREATE TABLE IF NOT EXISTS club_wheel_coupon_eligibility (email_hash CHAR(64) NOT NULL CHECK (email_hash ~ '^[0-9a-f]{64}$'), coupon_value SMALLINT NOT NULL CHECK (coupon_value IN (1000,2000)), source_order_hash CHAR(64) NOT NULL CHECK (source_order_hash ~ '^[0-9a-f]{64}$'), imported_at TIMESTAMPTZ NOT NULL DEFAULT now(), reserved_order_id TEXT, redeemed_at TIMESTAMPTZ, PRIMARY KEY (email_hash,coupon_value))",
+  "CREATE INDEX IF NOT EXISTS club_wheel_coupon_reservation_lookup ON club_wheel_coupon_eligibility (reserved_order_id) WHERE reserved_order_id IS NOT NULL",
+  "CREATE TABLE IF NOT EXISTS club_wheel_coupon_imports (id SMALLINT PRIMARY KEY CHECK (id = 1), eligible_emails INTEGER NOT NULL CHECK (eligible_emails > 0), coupon_1000_count INTEGER NOT NULL CHECK (coupon_1000_count >= 0), coupon_2000_count INTEGER NOT NULL CHECK (coupon_2000_count >= 0), source_digest CHAR(64) NOT NULL CHECK (source_digest ~ '^[0-9a-f]{64}$'), imported_at TIMESTAMPTZ NOT NULL DEFAULT now())",
+  "CREATE TABLE IF NOT EXISTS club_wheel_coupon_redemptions (order_id TEXT PRIMARY KEY, email_hash CHAR(64) NOT NULL CHECK (email_hash ~ '^[0-9a-f]{64}$'), coupon_values SMALLINT[] NOT NULL CHECK (cardinality(coupon_values) BETWEEN 1 AND 2), tariff TEXT NOT NULL CHECK (tariff IN ('basic','premium')), promo_input TEXT NOT NULL DEFAULT '', buyer_name_tag CHAR(64), provider TEXT NOT NULL CHECK (provider IN ('prodamus','cloudpayments')), price_rub INTEGER NOT NULL CHECK (price_rub > 0), state TEXT NOT NULL DEFAULT 'reserved' CHECK (state IN ('reserved','redeemed')), created_at TIMESTAMPTZ NOT NULL DEFAULT now(), redeemed_at TIMESTAMPTZ)",
+  "CREATE UNIQUE INDEX IF NOT EXISTS club_wheel_coupon_one_reservation_per_email ON club_wheel_coupon_redemptions (email_hash) WHERE state='reserved'",
   "UPDATE club_users SET access_until=NULL WHERE tariff='premium' AND status='active' AND access_until IS NOT NULL"
 ];
 function normalizeEmail(value){return String(value||'').trim().toLowerCase();}
@@ -231,6 +246,13 @@ async function resolveRepeatBuyerQuote(email){
   if(result.repeatBuyerHistoryStatus==='unavailable')console.warn('REPEAT_BUYER_HISTORY_LOOKUP_UNAVAILABLE');
   return result;
 }
+async function resolveWheelCouponQuote(email,tariff,promoInput,buyerName){
+  const result=await lookupWheelCouponQuote(pool,email,process.env.AUTH_CREDENTIAL_KEY,{
+    tariff,promoInput,buyerName
+  });
+  if(result.status==='unavailable')console.warn('WHEEL_COUPON_LOOKUP_UNAVAILABLE');
+  return result;
+}
 app.post('/api/checkout/quote',async(req,res,next)=>{
   res.set('Cache-Control','no-store');
   if(!allowCheckoutQuote(req))return res.status(429).json({message:'Слишком много проверок цены. Повторите через минуту.'});
@@ -239,22 +261,35 @@ app.post('/api/checkout/quote',async(req,res,next)=>{
   const email=normalizeEmail(req.body?.email);
   if(email.length>254||!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email))return res.status(400).json({message:'Укажите корректный email'});
   try{
-    const history=await resolveRepeatBuyerQuote(email);
+    const promoInput=req.body?.promo??'';
+    const buyerName=tariff==='premium'?normalizeBuyerName(req.body?.buyerName):null;
+    const [history,wheelCoupons]=await Promise.all([
+      resolveRepeatBuyerQuote(email),
+      resolveWheelCouponQuote(email,tariff,promoInput,buyerName)
+    ]);
     const quote=createCheckoutQuote({
       tariff,
       buyerEmail:email,
-      promoInput:req.body?.promo??'',
+      promoInput,
       repeatBuyerCount:history.repeatBuyerCount,
-      repeatBuyerHistoryStatus:history.repeatBuyerHistoryStatus
+      repeatBuyerHistoryStatus:history.repeatBuyerHistoryStatus,
+      wheelCouponValues:wheelCoupons.couponValues,
+      wheelCouponHistoryStatus:wheelCoupons.status,
+      reservedOrderId:wheelCoupons.reservedOrderId,
+      buyerName
     },process.env.AUTH_CREDENTIAL_KEY);
     return res.json({
       basePriceRub:quote.basePriceRub,
       discountRub:quote.discountRub,
       repeatBuyerDiscountRub:quote.repeatBuyerDiscountRub,
       availableRepeatBuyerDiscountRub:quote.availableRepeatBuyerDiscountRub,
+      wheelCouponDiscountRub:quote.wheelCouponDiscountRub,
+      wheelCouponCount:quote.wheelCouponValues.length,
+      discountSource:quote.discountSource,
       priceRub:quote.priceRub,
       quoteToken:quote.quoteToken,
-      repeatBuyerHistoryStatus:quote.repeatBuyerHistoryStatus
+      repeatBuyerHistoryStatus:quote.repeatBuyerHistoryStatus,
+      wheelCouponHistoryStatus:quote.wheelCouponHistoryStatus
     });
   }catch(error){
     return res.status(400).json({message:error.message});
@@ -263,7 +298,8 @@ app.post('/api/checkout/quote',async(req,res,next)=>{
 app.post('/api/checkout/session',async(req,res,next)=>{
   let checkoutProvider;
   try{checkoutProvider=await adminStore.activeCheckoutProvider();}catch(error){return next(error);}
-  if(checkoutProvider==='cloudpayments'&&req.body?.checkoutProtocol!==2)
+  const checkoutProtocol=Number(req.body?.checkoutProtocol||2);
+  if(checkoutProvider==='cloudpayments'&&![2,3].includes(checkoutProtocol))
     return res.status(409).json({message:'Форма оплаты обновилась. Обновите страницу сайта и попробуйте ещё раз.'});
   const tariff=req.body?.tariff;
   if(tariff!=='basic'&&tariff!=='premium')return res.status(400).json({message:'Неизвестный тариф'});
@@ -275,17 +311,25 @@ app.post('/api/checkout/session',async(req,res,next)=>{
   let repeatBuyerCount=0;
   let quote;
   let lockedPriceRub;
+  let reservedOrderId=null;
   if(quoteToken!==undefined&&quoteToken!==null&&quoteToken!==''){
     const verified=verifyCheckoutQuote(quoteToken,{
       tariff,
       buyerEmail:email,
-      promoInput:req.body?.promo??''
+      promoInput:req.body?.promo??'',
+      buyerName
     },process.env.AUTH_CREDENTIAL_KEY);
     if(!verified)return res.status(409).json({
       code:'PRICE_QUOTE_EXPIRED',
       message:'Цена обновилась. Проверьте её и повторите оплату.'
     });
     quote=verified.quote;
+    lockedPriceRub=quote.priceRub;
+    reservedOrderId=verified.reservedOrderId;
+  }else if(checkoutProtocol>=3){
+    // If personal lookup is unavailable, keep regular/manual checkout available.
+    try{quote=quotePrice(tariff,req.body?.promo??'',0);}
+    catch(error){return res.status(400).json({message:error.message});}
     lockedPriceRub=quote.priceRub;
   }else{
     const history=await resolveRepeatBuyerQuote(email);
@@ -304,12 +348,78 @@ app.post('/api/checkout/session',async(req,res,next)=>{
       const existing=await pool.query("SELECT 1 FROM club_users WHERE (email=$1 OR login_email=$1) AND password_hash IS NOT NULL LIMIT 1",[email]);
       if(existing.rowCount)return res.status(409).json({message:'У вас уже есть доступ по этому email. Войдите в клуб или обратитесь в службу заботы, если забыли пароль.'});
     }
+    if(reservedOrderId){
+      const emailHash=wheelCouponEmailHash(email,process.env.AUTH_CREDENTIAL_KEY);
+      const reservation=await getReservedWheelCouponOrder(pool,reservedOrderId,emailHash);
+      const sameValues=reservation&&JSON.stringify(reservation.coupon_values.map(Number).sort((a,b)=>a-b))===
+        JSON.stringify(quote.wheelCouponValues);
+      if(!reservation||reservation.tariff!==tariff||
+        reservation.promo_input!==quote.codes.join(' ')||
+        Number(reservation.price_rub)!==quote.priceRub||
+        reservation.buyer_name_tag!==(wheelCouponNameTag(buyerName,process.env.AUTH_CREDENTIAL_KEY)||null)||
+        !sameValues)return res.status(409).json({
+          code:'PRICE_QUOTE_EXPIRED',
+          message:'Цена изменилась. Проверьте её и повторите попытку оплаты.'
+        });
+      const paid=await pool.query('SELECT 1 FROM club_webhook_events WHERE event_id IN ($1,$2)',[
+        sha256('prodamus:'+reservedOrderId),sha256('cloudpayments:'+reservedOrderId)
+      ]);
+      if(paid.rowCount)return res.status(409).json({
+        code:'PRICE_QUOTE_EXPIRED',
+        message:'Оплата этого заказа уже подтверждена. Проверьте письмо с доступом.'
+      });
+      if(reservation.provider==='cloudpayments'){
+        const cloudOrder=await cloudStore.getOrder(reservedOrderId);
+        if(!cloudOrder||cloudOrder.status!=='pending')return res.status(409).json({
+          code:'PRICE_QUOTE_EXPIRED',
+          message:'Этот заказ уже обработан. Обновите цену перед новой оплатой.'
+        });
+        if(cloudOrder.payment_url)return res.set('Cache-Control','no-store').json({
+          provider:'cloudpayments',order_id:reservedOrderId,paymentUrl:cloudOrder.payment_url
+        });
+        const checkout=restoreCheckout(reservedOrderId,process.env.AUTH_CREDENTIAL_KEY,email,buyerName);
+        if(!checkout)return res.status(409).json({message:'Не удалось восстановить заказ. Обновите страницу.'});
+        return res.set('Cache-Control','no-store').json(await cloudService.create(checkout,tariff));
+      }
+      const saved=await pool.query(
+        `SELECT r.tariff,r.buyer_email,o.buyer_name
+           FROM club_checkout_consent_receipts r
+           LEFT JOIN club_checkout_orders o ON o.order_id=r.order_id
+          WHERE r.order_id=$1 AND r.buyer_email=$2`,
+        [reservedOrderId,email]
+      );
+      if(!saved.rowCount||saved.rows[0].tariff!==tariff||
+        (tariff==='premium'&&saved.rows[0].buyer_name!==buyerName))
+        return res.status(409).json({
+          code:'PRICE_QUOTE_EXPIRED',
+          message:'Не удалось восстановить прежний заказ. Проверьте цену и повторите попытку.'
+        });
+      const checkout=restoreCheckout(reservedOrderId,process.env.AUTH_CREDENTIAL_KEY,email,saved.rows[0].buyer_name);
+      if(!checkout)return res.status(409).json({message:'Не удалось восстановить заказ. Обновите страницу.'});
+      checkout.provider='prodamus';
+      checkout.paid_content=prodamusDelivery==='platform'?PLATFORM_ACCESS_NOTICE:tariff==='basic'
+        ? 'Базовый тариф клуба «Фабрика заготовок». Вступить в закрытый Telegram-клуб после оплаты: '+PUBLIC_URL+'/access/basic/'+reservedOrderId
+        : buildPremiumPaidContent(PUBLIC_URL,email,premiumPasswordForOrder(reservedOrderId,process.env.AUTH_CREDENTIAL_KEY));
+      return res.set('Cache-Control','no-store').json(checkout);
+    }
     const checkout=createCheckout(tariff,process.env.AUTH_CREDENTIAL_KEY,process.env,email,quote.codes.join(' '),tariff==='premium'?buyerName:undefined,repeatBuyerCount,lockedPriceRub);
     if(!checkout)return res.status(503).json({message:'Оплата пока недоступна'});
     {
       const client=await pool.connect();
       try{
         await client.query('BEGIN');
+        if(quote.wheelCouponValues?.length){
+          await reserveWheelCouponOrder(client,{
+            orderId:checkout.order_id,
+            emailHash:wheelCouponEmailHash(email,process.env.AUTH_CREDENTIAL_KEY),
+            couponValues:quote.wheelCouponValues,
+            tariff,
+            promoInput:quote.codes.join(' '),
+            buyerNameTag:wheelCouponNameTag(buyerName,process.env.AUTH_CREDENTIAL_KEY),
+            provider:checkoutProvider,
+            priceRub:quote.priceRub
+          });
+        }
         if(tariff==='premium')await client.query('INSERT INTO club_checkout_orders (order_id,buyer_email,buyer_name) VALUES ($1,$2,$3)',[checkout.order_id,email,buyerName]);
         await saveCheckoutConsentReceipt(client,{orderId:checkout.order_id,email,tariff,origin:req.get('Origin')||'direct-api',consents});
         if(checkoutProvider==='prodamus'&&mailRuntimeEnabled)
@@ -327,7 +437,13 @@ app.post('/api/checkout/session',async(req,res,next)=>{
       ? 'Базовый тариф клуба «Фабрика заготовок». Вступить в закрытый Telegram-клуб после оплаты: '+PUBLIC_URL+'/access/basic/'+checkout.order_id
       : buildPremiumPaidContent(PUBLIC_URL,email,premiumPasswordForOrder(checkout.order_id,process.env.AUTH_CREDENTIAL_KEY));
     res.set('Cache-Control','no-store').json(checkout);
-  }catch(error){next(error);}
+  }catch(error){
+    if(error instanceof WheelCouponReservationError)return res.status(409).json({
+      code:'PRICE_QUOTE_EXPIRED',
+      message:'Скидка уже закреплена за открытым заказом. Обновите цену — оплату можно продолжить.'
+    });
+    next(error);
+  }
 });
 app.use('/api/auth',(req,res,next)=>{res.set('Cache-Control','no-store');next();});
 app.post('/api/checkout/direct',async(req,res,next)=>{
@@ -517,6 +633,7 @@ app.post('/api/webhooks/prodamus',upload.any(),async(req,res,next)=>{
     const eventId=sha256('prodamus:'+orderId);
     if(platformOrder){
       await fulfillProdamusMailOrder(pool,orderId,payload,{
+        redeemWheelCoupons:(client,savedOrderId)=>redeemWheelCouponOrder(client,savedOrderId),
         async grantPremium(client,order){
           const userKey='order:'+order.order_id;
           const password=premiumPasswordForOrder(order.order_id,process.env.AUTH_CREDENTIAL_KEY);
@@ -536,7 +653,17 @@ app.post('/api/webhooks/prodamus',upload.any(),async(req,res,next)=>{
       return res.status(200).send('ok');
     }
     if(checkout.tariff==='basic'){
-      await pool.query('INSERT INTO club_webhook_events (event_id,payload) VALUES ($1,$2::jsonb) ON CONFLICT (event_id) DO NOTHING',[eventId,JSON.stringify({tariff:'basic',source:'site',handledBy:'prodamus'})]);
+      const client=await pool.connect();
+      try{
+        await client.query('BEGIN');
+        const event=await client.query(
+          'INSERT INTO club_webhook_events (event_id,payload) VALUES ($1,$2::jsonb) ON CONFLICT (event_id) DO NOTHING RETURNING event_id',
+          [eventId,JSON.stringify({tariff:'basic',source:'site',handledBy:'prodamus'})]
+        );
+        if(event.rowCount)await redeemWheelCouponOrder(client,orderId);
+        await client.query('COMMIT');
+      }catch(error){await client.query('ROLLBACK').catch(()=>{});throw error;}
+      finally{client.release();}
       return res.status(200).send('ok');
     }
     const client=await pool.connect();
@@ -548,6 +675,7 @@ app.post('/api/webhooks/prodamus',upload.any(),async(req,res,next)=>{
         : payload;
       const event=await client.query('INSERT INTO club_webhook_events (event_id,payload) VALUES ($1,$2::jsonb) ON CONFLICT (event_id) DO NOTHING RETURNING event_id',[eventId,JSON.stringify(auditPayload)]);
       if(event.rowCount){
+        await redeemWheelCouponOrder(client,orderId);
         const found=await client.query('SELECT password_hash,welcome_email_sent_at,credential_email_ciphertext,status FROM club_users WHERE email=$1 FOR UPDATE',[email]);
         const existing=found.rows[0];
         if(checkout.orderId){

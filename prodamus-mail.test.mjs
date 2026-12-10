@@ -5,7 +5,7 @@ import net from 'node:net';
 import crypto from 'node:crypto';
 import pg from 'pg';
 import {createCheckout,premiumPasswordForOrder} from './checkout.mjs';
-import {prodamusDeliveryMode,PLATFORM_ACCESS_NOTICE} from './prodamus-mail.mjs';
+import {fulfillProdamusMailOrder,prodamusDeliveryMode,PLATFORM_ACCESS_NOTICE} from './prodamus-mail.mjs';
 import {drainAccessMail} from './cloudpayments-store.mjs';
 import {sendCredentialsEmail,sendBasicAccessEmail} from './email.mjs';
 import {pollMailStatuses} from './mail-monitor.mjs';
@@ -29,6 +29,68 @@ test('Prodamus access: safe default, invalid mode and missing mail config fail c
     PRODAMUS_ACCESS_WORKER_ENABLED:'true',AUTH_EMAIL_PROVIDER:'notisend',NOTISEND_API_KEY:'synthetic',AUTH_FROM_EMAIL:'care@example.test'}),'platform');
   assert.throws(()=>prodamusDeliveryMode({PRODAMUS_ACCESS_DELIVERY:'platform',
     PRODAMUS_ACCESS_WORKER_ENABLED:'false',AUTH_EMAIL_PROVIDER:'notisend',NOTISEND_API_KEY:'synthetic',AUTH_FROM_EMAIL:'care@example.test'}));
+});
+
+test('signed Prodamus success redeems a reserved wheel coupon in the payment transaction',async()=>{
+  const state={payments:new Map(),redemptions:0,commits:0,rollbacks:0};
+  const client={
+    release(){},
+    async query(sql,args=[]){
+      if(sql==='BEGIN'||sql.includes('pg_advisory_xact_lock'))return {rows:[],rowCount:0};
+      if(sql==='COMMIT'){state.commits++;return {rows:[],rowCount:0};}
+      if(sql==='ROLLBACK'){state.rollbacks++;return {rows:[],rowCount:0};}
+      if(sql.startsWith('SELECT * FROM club_cp_orders'))return {rows:[{
+        order_id:'paid-wheel-coupon-order',test_mode:false,buyer_email:'buyer@example.org',
+        amount_cents:'549000',tariff:'basic',status:'pending',payment_provider:'prodamus',
+        access_delivery_provider:'platform'
+      }],rowCount:1};
+      if(sql.includes('AS required')&&sql.includes('club_cp_orders o'))return {rows:[{required:false}],rowCount:1};
+      if(sql.startsWith('SELECT order_id FROM club_cp_payments')){
+        const orderId=state.payments.get(args[0]);
+        return {rows:orderId?[{order_id:orderId}]:[],rowCount:orderId?1:0};
+      }
+      if(sql.startsWith('SELECT 1 FROM club_webhook_events'))return {rows:[],rowCount:0};
+      if(sql.startsWith('INSERT INTO club_cp_payments'))state.payments.set(args[0],args[1]);
+      return {rows:[],rowCount:1};
+    }
+  };
+  const pool={connect:async()=>client};
+  const payload={order_id:'provider-payment-1',customer_email:'buyer@example.org',sum:'5490.00'};
+  const redeem=async()=>{state.redemptions++;};
+  await fulfillProdamusMailOrder(pool,'paid-wheel-coupon-order',payload,{redeemWheelCoupons:redeem});
+  assert.equal(state.redemptions,1);
+  assert.equal(state.commits,1);
+  await fulfillProdamusMailOrder(pool,'paid-wheel-coupon-order',payload,{redeemWheelCoupons:redeem});
+  assert.equal(state.redemptions,2); // The real helper returns false for an already redeemed coupon.
+  assert.equal(state.commits,2);
+});
+
+test('Prodamus coupon redemption failure rolls back webhook fulfillment',async()=>{
+  let rolledBack=0;
+  const client={
+    release(){},
+    async query(sql){
+      if(sql==='BEGIN'||sql.includes('pg_advisory_xact_lock'))return {rows:[],rowCount:0};
+      if(sql==='ROLLBACK'){rolledBack++;return {rows:[],rowCount:0};}
+      if(sql==='COMMIT')return {rows:[],rowCount:0};
+      if(sql.startsWith('SELECT * FROM club_cp_orders'))return {rows:[{
+        order_id:'paid-wheel-coupon-order',test_mode:false,buyer_email:'buyer@example.org',
+        amount_cents:'549000',tariff:'basic',status:'pending',payment_provider:'prodamus',
+        access_delivery_provider:'platform'
+      }],rowCount:1};
+      if(sql.includes('AS required')&&sql.includes('club_cp_orders o'))return {rows:[{required:false}],rowCount:1};
+      if(sql.startsWith('SELECT order_id FROM club_cp_payments'))return {rows:[],rowCount:0};
+      if(sql.startsWith('SELECT 1 FROM club_webhook_events'))return {rows:[],rowCount:0};
+      return {rows:[],rowCount:1};
+    }
+  };
+  await assert.rejects(fulfillProdamusMailOrder(
+    {connect:async()=>client},
+    'paid-wheel-coupon-order',
+    {order_id:'provider-payment-2',customer_email:'buyer@example.org',sum:'5490.00'},
+    {redeemWheelCoupons:async()=>{throw new Error('coupon redemption failed');}}
+  ),/coupon redemption failed/u);
+  assert.equal(rolledBack,1);
 });
 
 test('Prodamus access: isolated checkout → signed payment → durable mail → delivery → admin',

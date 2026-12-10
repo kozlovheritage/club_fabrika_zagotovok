@@ -76,17 +76,20 @@ test('collection code normalizes input and keeps one fixed price without extra r
 test('repeat-buyer discounts subtract from the selected tariff and stay standalone from promo codes', () => {
   const expected = {
     premium: [7990, 7790, 7390, 6000],
-    basic: [6490, 6290, 5890, 4500]
+    basic: [6490, 6490, 5990, 5990]
   };
   for (const tariff of ['premium', 'basic']) {
     for (let count = 1; count <= 4; count += 1) {
       const price = expected[tariff][count - 1];
       assert.equal(quotePrice(tariff, '', count).priceRub, price);
-      assert.equal(quotePrice(tariff, '', count).repeatBuyerDiscountRub, [500, 700, 1100, 2490][count - 1]);
+      const historyDiscount = tariff === 'premium'
+        ? [500, 700, 1100, 2490][count - 1]
+        : [500, 500, 1000, 1000][count - 1];
+      assert.equal(quotePrice(tariff, '', count).repeatBuyerDiscountRub, historyDiscount);
       const promoQuote = quotePrice(tariff, 'SKIDKA1C', count);
       assert.equal(promoQuote.priceRub, tariff === 'premium' ? 5690 : 4990);
       assert.equal(promoQuote.repeatBuyerDiscountRub, 0);
-      assert.equal(promoQuote.availableRepeatBuyerDiscountRub, [500, 700, 1100, 2490][count - 1]);
+      assert.equal(promoQuote.availableRepeatBuyerDiscountRub, historyDiscount);
       assert.throws(
         () => quotePrice(tariff, 'NO_SUCH_CODE', count),
         /Промокод не найден/u
@@ -105,6 +108,66 @@ test('repeat-buyer discounts subtract from the selected tariff and stay standalo
       }, key).kind, 'site');
     }
   }
+});
+
+test('wheel coupons auto-apply to either tariff and only stack with each other', () => {
+  for (const [tariff, basePrice, expectedPairPrice] of [
+    ['premium', 8490, 5490],
+    ['basic', 6990, 3990]
+  ]) {
+    const quote = quotePrice(tariff, '', 0, [2000, 1000]);
+    assert.equal(quote.basePriceRub, basePrice);
+    assert.equal(quote.priceRub, expectedPairPrice);
+    assert.equal(quote.wheelCouponDiscountRub, 3000);
+    assert.deepEqual(quote.wheelCouponValues, [1000, 2000]);
+    assert.equal(quote.discountRub, 3000);
+  }
+  const betterHistory = quotePrice('premium', '', 4, [2000]);
+  assert.equal(betterHistory.priceRub, 6000);
+  assert.equal(betterHistory.repeatBuyerDiscountRub, 2490);
+  assert.equal(betterHistory.wheelCouponDiscountRub, 0);
+  assert.deepEqual(betterHistory.wheelCouponValues, []);
+
+  const manualPromo = quotePrice('premium', 'FABRIKA1R', 4, [1000, 2000]);
+  assert.equal(manualPromo.priceRub, 3890);
+  assert.equal(manualPromo.discountSource, 'promo');
+  assert.equal(manualPromo.wheelCouponDiscountRub, 0);
+  assert.deepEqual(manualPromo.wheelCouponValues, []);
+  assert.throws(() => quotePrice('basic', 'FORCLUBFZ3'));
+  assert.throws(() => quotePrice('basic', 'FZCLUBB1R'));
+});
+
+test('signed quote locks wheel coupon values, history comparison, and a reserved retry order', () => {
+  const now = 1_800_000_000_000;
+  const checkout = createCheckout(
+    'premium', key, env, 'buyer@example.org', '', 'Анна Петрова', 0, 5490
+  );
+  const quote = createCheckoutQuote({
+    tariff: 'premium',
+    buyerEmail: 'Buyer@Example.org',
+    buyerName: 'Анна Петрова',
+    repeatBuyerCount: 2,
+    wheelCouponValues: [2000, 1000],
+    reservedOrderId: checkout.order_id
+  }, key, now);
+  assert.equal(quote.priceRub, 5490);
+  assert.equal(quote.wheelCouponDiscountRub, 3000);
+  assert.equal(quote.repeatBuyerDiscountRub, 0);
+  assert.equal(quote.availableRepeatBuyerDiscountRub, 700);
+  const verified = verifyCheckoutQuote(quote.quoteToken, {
+    tariff: 'premium', buyerEmail: 'buyer@example.org', buyerName: 'Анна Петрова', promoInput: ''
+  }, key, now + 1000);
+  assert.equal(verified.quote.priceRub, 5490);
+  assert.deepEqual(verified.quote.wheelCouponValues, [1000, 2000]);
+  assert.equal(verified.reservedOrderId, checkout.order_id);
+
+  assert.equal(verifyCheckoutQuote(quote.quoteToken, {
+    tariff: 'premium', buyerEmail: 'buyer@example.org', promoInput: 'FABRIKA1R'
+  }, key, now + 1000), null);
+  assert.equal(verifyCheckoutQuote(quote.quoteToken, {
+    tariff: 'premium', buyerEmail: 'buyer@example.org', buyerName: 'Мария Петрова', promoInput: ''
+  }, key, now + 1000), null);
+  assert.equal(quote.quoteToken.includes('Анна'), false);
 });
 
 test('signed checkout quote locks the displayed price to its email, tariff, promo and expiry', () => {

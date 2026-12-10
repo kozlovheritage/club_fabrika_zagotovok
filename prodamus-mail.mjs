@@ -38,7 +38,7 @@ const eventKey=(provider,id)=>crypto.createHash('sha256').update(provider+':'+id
 
 // Called only after the HTTP handler validates the genuine provider signature,
 // successful payment status and signed checkout/product/price.
-export async function fulfillProdamusMailOrder(pool,orderId,payload,{grantPremium}){
+export async function fulfillProdamusMailOrder(pool,orderId,payload,{grantPremium,redeemWheelCoupons=async()=>{}}){
   const providerId=String(payload.order_id||'');
   if(!/^[A-Za-z0-9_-]{1,100}$/.test(providerId))throw new CloudPaymentsError('Неизвестный номер платежа',422);
   const transactionId='prodamus:'+providerId;
@@ -58,6 +58,7 @@ export async function fulfillProdamusMailOrder(pool,orderId,payload,{grantPremiu
     if(previous){
       if(previous.order_id!==orderId)throw new CloudPaymentsError('Платёж относится к другому заказу',422);
       if(requiresReview)await client.query("UPDATE club_cp_orders SET status='review' WHERE order_id=$1",[orderId]);
+      await redeemWheelCoupons(client,orderId);
       await client.query('COMMIT');return;
     }
     const already=await client.query('SELECT 1 FROM club_webhook_events WHERE event_id IN ($1,$2)',
@@ -68,6 +69,7 @@ export async function fulfillProdamusMailOrder(pool,orderId,payload,{grantPremiu
       grant=await grantPremium(client,order);
       if(grant.review)outcome='review';
     }
+    await redeemWheelCoupons(client,orderId);
     await client.query('INSERT INTO club_cp_payments(transaction_id,order_id,outcome) VALUES($1,$2,$3)',[transactionId,orderId,outcome]);
     await client.query(`INSERT INTO club_cp_payment_events
       (event_id,order_id,payment_provider,event_type,provider_status,transaction_id,amount_cents,currency)
