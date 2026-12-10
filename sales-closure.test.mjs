@@ -4,7 +4,6 @@ import {readFile} from 'node:fs/promises';
 import {rejectClosedSales} from './sales-closure.mjs';
 
 const OPEN_AT=Date.parse('2026-12-10T12:00:00+03:00');
-const CLOSE_AT=Date.parse('2026-12-12T21:00:00+03:00');
 function requestAt(now,method='POST',path='/session') {
   let nextCalled=false;
   const res={
@@ -28,20 +27,21 @@ test('Checkout opens at the exact Moscow opening time',()=>{
   assert.equal(res.statusCode,undefined);
   assert.equal(nextCalled,true);
 });
-test('Checkout remains open one millisecond before closing',()=>{
-  const {res,nextCalled}=requestAt(CLOSE_AT-1);
+test('Checkout stays open after the former scheduled closing time',()=>{
+  const formerClose=Date.parse('2026-12-12T21:00:00+03:00');
+  const {res,nextCalled}=requestAt(formerClose+1);
   assert.equal(res.statusCode,undefined);
   assert.equal(nextCalled,true);
 });
-test('Checkout closes at the exact Moscow closing time',()=>{
-  const {res,nextCalled}=requestAt(CLOSE_AT);
-  assert.equal(res.statusCode,403);
-  assert.equal(res.body.code,'SALES_CLOSED');
+test('Checkout fails closed if the server clock is invalid',()=>{
+  const {res,nextCalled}=requestAt(Number.NaN);
+  assert.equal(res.statusCode,503);
+  assert.equal(res.body.code,'SALES_SCHEDULE_UNAVAILABLE');
   assert.equal(res.headers['Cache-Control'],'no-store');
   assert.equal(nextCalled,false);
 });
 test('Recovery for an already-issued order stays available after closing',()=>{
-  const {res,nextCalled}=requestAt(CLOSE_AT,'POST','/direct');
+  const {res,nextCalled}=requestAt(Date.parse('2026-12-13T00:00:00+03:00'),'POST','/direct');
   assert.equal(res.statusCode,undefined);
   assert.equal(nextCalled,true);
 });
