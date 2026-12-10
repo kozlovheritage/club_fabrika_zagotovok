@@ -52,7 +52,10 @@ async function main() {
   if (!process.env.DATABASE_URL) throw new Error('DATABASE_URL is required for --apply.');
 
   const {default: pg} = await import('pg');
-  const pool = new pg.Pool({connectionString: process.env.DATABASE_URL});
+  const pool = new pg.Pool({
+    connectionString: process.env.DATABASE_URL,
+    ssl: process.env.PGSSL === 'false' ? false : {rejectUnauthorized: false}
+  });
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
