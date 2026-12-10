@@ -24,6 +24,7 @@ import {MAIL_MONITOR_SCHEMA,pollMailStatuses,notifyMailAttention} from './mail-m
 import {PRODAMUS_MAIL_SCHEMA,PLATFORM_ACCESS_NOTICE,prodamusDeliveryMode,saveProdamusMailOrder,getProdamusMailOrder,fulfillProdamusMailOrder} from './prodamus-mail.mjs';
 import {AccountDeletionError,deleteMemberAccount} from './account-deletion.mjs';
 import {lookupRepeatBuyerQuoteCount} from './repeat-buyer-discounts.mjs';
+import {createDatabaseHealthHandler} from './monitor-health.mjs';
 
 const {Pool}=pg;
 const scryptAsync=promisify(crypto.scrypt);
@@ -170,6 +171,10 @@ mountAdmin(app,express,{enabled:adminEnabled,cloudEnabled:()=>mailRuntimeEnabled
   siteUrl:PUBLIC_URL,key:process.env.AUTH_CREDENTIAL_KEY,alertsConfigured,
   checkStatus:orderId=>pollMailStatuses(pool,{orderId})});
 app.get('/api/health',(req,res)=>res.json({ok:true}));
+app.get('/api/health/db',createDatabaseHealthHandler({
+  token:process.env.CLUB_API_HEALTH_TOKEN,
+  query:()=>pool.query('SELECT 1')
+}));
 app.get('/api/legal/checkout-documents',(req,res)=>{
   const origin=req.get('Origin');
   if(origin&&SALES_ORIGINS.includes(origin)){res.set('Access-Control-Allow-Origin',origin);res.set('Vary','Origin');}
