@@ -327,3 +327,22 @@ for (const tariff of ['basic', 'premium']) {
     if (tariff === 'premium') assert.match(premiumPasswordForOrder(order.order_id, key), /^Fz-[A-Za-z0-9_-]{18}$/);
   });
 }
+
+test('premium-only fixed promo codes FABRIKA2PRr and B2fabrikap apply only to premium and stay standalone', () => {
+  const first = quotePrice('premium', 'FABRIKA2PRr', 4, [2000]);
+  assert.equal(first.priceRub, 2490);
+  assert.equal(first.discountSource, 'promo');
+  assert.equal(first.wheelCouponDiscountRub, 0);
+  assert.equal(first.repeatBuyerDiscountRub, 0);
+
+  const second = quotePrice('premium', 'B2fabrikap', 4, [2000]);
+  assert.equal(second.priceRub, 3800);
+  assert.equal(second.discountSource, 'promo');
+  assert.equal(second.wheelCouponDiscountRub, 0);
+  assert.equal(second.repeatBuyerDiscountRub, 0);
+
+  assert.throws(() => quotePrice('basic', 'FABRIKA2PRr'), /только для расширенного тарифа/);
+  assert.throws(() => quotePrice('basic', 'B2fabrikap'), /только для расширенного тарифа/);
+  assert.throws(() => quotePrice('premium', 'FABRIKA2PRr SKIDKA1C'), /нельзя суммировать/);
+  assert.throws(() => quotePrice('premium', 'B2fabrikap FABRIKA2PRr'), /нельзя суммировать/);
+});

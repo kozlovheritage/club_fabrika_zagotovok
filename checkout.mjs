@@ -23,7 +23,9 @@ const FIXED_PRICES = {
   FABRIKA1R: {premium: 3890, basic: 2890},
   FABRIKA1B: {premium: 4500, basic: 3500},
   FABRIKA2PR: {premium: 1690, basic: 1490},
-  FABRIKAB2P: {premium: 2390, basic: 1490}
+  FABRIKAB2P: {premium: 2390, basic: 1490},
+  FABRIKA2PRR: {premium: 2490},
+  B2FABRIKAP: {premium: 3800}
 };
 const CHECKOUT_QUOTE_TTL_MS = 10 * 60 * 1000;
 
@@ -58,7 +60,11 @@ function calculateQuote(tariff, promoInput, availableRepeatBuyerDiscountRub, whe
     if (codes.every(code => code === 'SKIDKA1C')) {
       promoPriceRub = COLLECTION_PRICES[tariff];
     } else if (codes.length === 1 && FIXED_PRICES[codes[0]]) {
-      promoPriceRub = FIXED_PRICES[codes[0]][tariff];
+      const fixedPrice = FIXED_PRICES[codes[0]][tariff];
+      if (!Number.isSafeInteger(fixedPrice)) {
+        throw new Error('Этот промокод действует только для расширенного тарифа');
+      }
+      promoPriceRub = fixedPrice;
     } else {
       throw new Error(codes.some(code => !FIXED_PRICES[code] && code !== 'SKIDKA1C')
         ? 'Промокод не найден' : 'Эти промокоды нельзя суммировать');
