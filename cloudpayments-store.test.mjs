@@ -2,10 +2,15 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {createCloudStore,drainAccessMail} from './cloudpayments-store.mjs';
 
-function database({tariff='premium',testMode=false,legacy=false,grantError=false,review=false,redeemError=false}={}){
+function database({
+  tariff='premium',testMode=false,legacy=false,grantError=false,review=false,
+  redeemError=false,upgradePromo=false,upgradePromoValid=true
+}={}){
   const state={order:{order_id:'synthetic-order',buyer_email:'test@example.test',
-    tariff,status:'pending',test_mode:testMode},payments:new Map(),events:[],mail:[],grants:0,
-    redemptions:0,commits:0,rollbacks:0};
+    tariff,status:'pending',test_mode:testMode,
+    ...(upgradePromo?{amount_cents:'150000',upgrade_promo_hash:'synthetic-upgrade-hash'}:{})},
+    payments:new Map(),events:[],mail:[],grants:0,redemptions:0,upgradeRedemptions:0,
+    commits:0,rollbacks:0};
   const client={release(){},async query(sql,args=[]){
     if(sql==='BEGIN'||sql.includes('pg_advisory_xact_lock'))return {rows:[],rowCount:0};
     if(sql==='COMMIT'){state.commits++;return {rows:[]};}
@@ -33,6 +38,9 @@ function database({tariff='premium',testMode=false,legacy=false,grantError=false
     assert.equal(orderId,'synthetic-order');
     state.redemptions++;
     if(redeemError)throw new Error('coupon redemption failed');
+  },validateUpgradePromo:async()=>upgradePromoValid,redeemUpgradePromo:async()=>{
+    state.upgradeRedemptions++;
+    return true;
   }});
   return {state,store};
 }
@@ -67,6 +75,23 @@ test('identity conflict is recorded for review, not password replacement or wron
   const {state,store}=database({review:true});
   await store.fulfill('synthetic-order','123');
   assert.equal(state.order.status,'review');assert.equal(state.mail.length,0);assert.equal(state.events.length,0);
+});
+test('upgrade payment grants premium only with a valid reservation and redeems it in the same transaction',async()=>{
+  const {state,store}=database({upgradePromo:true});
+  await store.fulfill('synthetic-order','upgrade-payment');
+  assert.equal(state.grants,1);
+  assert.equal(state.upgradeRedemptions,1);
+  assert.equal(state.mail.length,1);
+  assert.equal(state.outcome,'fulfilled');
+});
+test('upgrade payment with an invalid reservation is recorded for review without access',async()=>{
+  const {state,store}=database({upgradePromo:true,upgradePromoValid:false});
+  await store.fulfill('synthetic-order','upgrade-payment');
+  assert.equal(state.grants,0);
+  assert.equal(state.upgradeRedemptions,0);
+  assert.equal(state.mail.length,0);
+  assert.equal(state.outcome,'review');
+  assert.equal(state.order.status,'review');
 });
 test('fulfillment failure rolls back and does not acknowledge a completed grant',async()=>{
   const {state,store}=database({grantError:true});

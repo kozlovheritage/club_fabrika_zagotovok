@@ -33,6 +33,14 @@ import {
   wheelCouponNameTag,
   WheelCouponReservationError
 } from './wheel-coupon-discounts.mjs';
+import {
+  UPGRADE_PROMO_SCHEMA,
+  UpgradePromoReservationError,
+  lookupUpgradePromo,
+  redeemUpgradePromo,
+  reserveUpgradePromo,
+  validateUpgradePromoForOrder
+} from './upgrade-promos.mjs';
 import {createDatabaseHealthHandler} from './monitor-health.mjs';
 
 const {Pool}=pg;
@@ -85,6 +93,8 @@ const cloudStore=createCloudStore(pool,{
   test:cloudConfig.test,
   receiptProvider:cloudConfig.receiptProvider,
   redeemWheelCoupons:redeemWheelCouponOrder,
+  validateUpgradePromo:validateUpgradePromoForOrder,
+  redeemUpgradePromo,
   async grantPremium(client,order){
     const userKey='order:'+order.order_id;
     const existing=await client.query('SELECT email,status FROM club_users WHERE email=$1 OR (login_email=$2 AND password_hash IS NOT NULL) FOR UPDATE',[userKey,order.buyer_email]);
@@ -174,6 +184,7 @@ async function initDatabase(){
   // Turning the switch back off must not abandon already-issued platform orders.
   mailRuntimeEnabled=cloudConfig.enabled||prodamusDelivery==='platform'||Boolean(existing);
   if(mailRuntimeEnabled)for(const statement of [...CLOUD_SCHEMA,...MAIL_MONITOR_SCHEMA,...PRODAMUS_MAIL_SCHEMA])await pool.query(statement);
+  if(mailRuntimeEnabled)for(const statement of UPGRADE_PROMO_SCHEMA)await pool.query(statement);
   if(adminEnabled)for(const statement of HISTORY_SCHEMA)await pool.query(statement);
   await archiveConsentDocuments(pool);
 }
@@ -255,6 +266,44 @@ async function resolveWheelCouponQuote(email,tariff,promoInput,buyerName){
   if(result.status==='unavailable')console.warn('WHEEL_COUPON_LOOKUP_UNAVAILABLE');
   return result;
 }
+function isUpgradePromoAttempt(value){
+  return typeof value==='string'&&value.trim().toUpperCase().startsWith('FZUP-');
+}
+async function restoreUpgradePromoCheckout(reservation,email,buyerName){
+  const orderId=reservation.reservedOrderId;
+  if(reservation.provider==='cloudpayments'){
+    const cloudOrder=await cloudStore.getOrder(orderId);
+    if(!cloudOrder||cloudOrder.tariff!=='premium'||cloudOrder.status!=='pending'||
+      Number(cloudOrder.amount_cents)!==150000||cloudOrder.buyer_email!==email||cloudOrder.test_mode)
+      return null;
+    if(cloudOrder.payment_url)return {provider:'cloudpayments',order_id:orderId,paymentUrl:cloudOrder.payment_url};
+    const checkout=restoreCheckout(orderId,process.env.AUTH_CREDENTIAL_KEY,email,buyerName);
+    return checkout?await cloudService.create(checkout,'premium',{upgradePromo:{
+      codeHash:reservation.codeHash,buyerEmail:email,provider:'cloudpayments'
+    }}):null;
+  }
+  if(reservation.provider!=='prodamus')return null;
+  const [saved,platformOrder]=await Promise.all([
+    pool.query(
+      `SELECT r.tariff,r.buyer_email,o.buyer_name
+         FROM club_checkout_consent_receipts r
+         LEFT JOIN club_checkout_orders o ON o.order_id=r.order_id
+        WHERE r.order_id=$1 AND r.buyer_email=$2`,
+      [orderId,email]
+    ),
+    getProdamusMailOrder(pool,orderId)
+  ]);
+  if(!saved.rowCount||saved.rows[0].tariff!=='premium'||
+    saved.rows[0].buyer_name!==buyerName||
+    !platformOrder||Number(platformOrder.amount_cents)!==150000)
+    return null;
+  const checkout=restoreCheckout(orderId,process.env.AUTH_CREDENTIAL_KEY,email,saved.rows[0].buyer_name);
+  if(!checkout)return null;
+  checkout.provider='prodamus';
+  checkout.paid_content=prodamusDelivery==='platform'?PLATFORM_ACCESS_NOTICE:
+    buildPremiumPaidContent(PUBLIC_URL,email,premiumPasswordForOrder(orderId,process.env.AUTH_CREDENTIAL_KEY));
+  return checkout;
+}
 app.post('/api/checkout/quote',async(req,res,next)=>{
   res.set('Cache-Control','no-store');
   if(!allowCheckoutQuote(req))return res.status(429).json({message:'Слишком много проверок цены. Повторите через минуту.'});
@@ -265,10 +314,21 @@ app.post('/api/checkout/quote',async(req,res,next)=>{
   try{
     const promoInput=req.body?.promo??'';
     const buyerName=tariff==='premium'?normalizeBuyerName(req.body?.buyerName):null;
-    const [history,wheelCoupons]=await Promise.all([
-      resolveRepeatBuyerQuote(email),
-      resolveWheelCouponQuote(email,tariff,promoInput,buyerName)
-    ]);
+    let history;
+    let wheelCoupons;
+    let upgradePromo=null;
+    if(isUpgradePromoAttempt(promoInput)){
+      const match=await lookupUpgradePromo(pool,email,promoInput);
+      if(!match)throw new Error('Персональный код не найден или не подходит для этой покупки');
+      history={repeatBuyerCount:0,repeatBuyerHistoryStatus:'disabled'};
+      wheelCoupons={couponValues:[],status:'disabled',reservedOrderId:null};
+      upgradePromo={codeHash:match.codeHash};
+    }else{
+      [history,wheelCoupons]=await Promise.all([
+        resolveRepeatBuyerQuote(email),
+        resolveWheelCouponQuote(email,tariff,promoInput,buyerName)
+      ]);
+    }
     const quote=createCheckoutQuote({
       tariff,
       buyerEmail:email,
@@ -278,6 +338,7 @@ app.post('/api/checkout/quote',async(req,res,next)=>{
       wheelCouponValues:wheelCoupons.couponValues,
       wheelCouponHistoryStatus:wheelCoupons.status,
       reservedOrderId:wheelCoupons.reservedOrderId,
+      upgradePromo,
       buyerName
     },process.env.AUTH_CREDENTIAL_KEY);
     return res.json({
@@ -314,6 +375,7 @@ app.post('/api/checkout/session',async(req,res,next)=>{
   let quote;
   let lockedPriceRub;
   let reservedOrderId=null;
+  let upgradePromo=null;
   if(quoteToken!==undefined&&quoteToken!==null&&quoteToken!==''){
     const verified=verifyCheckoutQuote(quoteToken,{
       tariff,
@@ -328,7 +390,12 @@ app.post('/api/checkout/session',async(req,res,next)=>{
     quote=verified.quote;
     lockedPriceRub=quote.priceRub;
     reservedOrderId=verified.reservedOrderId;
+    upgradePromo=verified.upgradePromo;
   }else if(checkoutProtocol>=3){
+    if(isUpgradePromoAttempt(req.body?.promo))return res.status(409).json({
+      code:'PRICE_QUOTE_EXPIRED',
+      message:'Сначала проверьте персональный код и цену на этой странице.'
+    });
     // If personal lookup is unavailable, keep regular/manual checkout available.
     try{quote=quotePrice(tariff,req.body?.promo??'',0);}
     catch(error){return res.status(400).json({message:error.message});}
@@ -349,6 +416,21 @@ app.post('/api/checkout/session',async(req,res,next)=>{
     if(tariff==='premium'){
       const existing=await pool.query("SELECT 1 FROM club_users WHERE (email=$1 OR login_email=$1) AND password_hash IS NOT NULL LIMIT 1",[email]);
       if(existing.rowCount)return res.status(409).json({message:'У вас уже есть доступ по этому email. Войдите в клуб или обратитесь в службу заботы, если забыли пароль.'});
+    }
+    if(upgradePromo){
+      const current=await lookupUpgradePromo(pool,email,req.body?.promo??'');
+      if(!current||current.codeHash!==upgradePromo.codeHash)return res.status(409).json({
+          code:'PRICE_QUOTE_EXPIRED',
+          message:'Персональный код или цена изменились. Проверьте их ещё раз.'
+        });
+      if(current.reservedOrderId){
+        const restored=await restoreUpgradePromoCheckout(current,email,buyerName);
+        if(!restored)return res.status(409).json({
+          code:'PRICE_QUOTE_EXPIRED',
+          message:'Не удалось восстановить оплату по этому коду. Обновите страницу и проверьте статус заказа.'
+        });
+        return res.set('Cache-Control','no-store').json(restored);
+      }
     }
     if(reservedOrderId){
       const emailHash=wheelCouponEmailHash(email,process.env.AUTH_CREDENTIAL_KEY);
@@ -426,12 +508,26 @@ app.post('/api/checkout/session',async(req,res,next)=>{
         await saveCheckoutConsentReceipt(client,{orderId:checkout.order_id,email,tariff,origin:req.get('Origin')||'direct-api',consents});
         if(checkoutProvider==='prodamus'&&mailRuntimeEnabled)
           await saveProdamusMailOrder(client,checkout,tariff,prodamusDelivery);
+        if(upgradePromo&&checkoutProvider==='prodamus'){
+          if(!mailRuntimeEnabled)
+            throw new UpgradePromoReservationError('Заказы клуба пока не настроены для персональных кодов');
+          await reserveUpgradePromo(client,{
+            ...upgradePromo,
+            orderId:checkout.order_id,
+            buyerEmail:email,
+            provider:checkoutProvider
+          });
+        }
         await client.query('COMMIT');
       }catch(error){await client.query('ROLLBACK').catch(()=>{});throw error;}
       finally{client.release();}
     }
     if(checkoutProvider==='cloudpayments'){
-      const payment=await cloudService.create(checkout,tariff);
+      const payment=upgradePromo
+        ? await cloudService.create(checkout,tariff,{upgradePromo:{
+            ...upgradePromo,buyerEmail:email,provider:'cloudpayments'
+          }})
+        : await cloudService.create(checkout,tariff);
       return res.set('Cache-Control','no-store').json(payment);
     }
     checkout.provider='prodamus';
@@ -443,6 +539,10 @@ app.post('/api/checkout/session',async(req,res,next)=>{
     if(error instanceof WheelCouponReservationError)return res.status(409).json({
       code:'PRICE_QUOTE_EXPIRED',
       message:'Скидка уже закреплена за открытым заказом. Обновите цену — оплату можно продолжить.'
+    });
+    if(error instanceof UpgradePromoReservationError)return res.status(409).json({
+      code:'PRICE_QUOTE_EXPIRED',
+      message:'Код уже закреплён за открытой оплатой. Обновите страницу — оплату можно продолжить.'
     });
     next(error);
   }
@@ -665,6 +765,8 @@ app.post('/api/webhooks/prodamus',upload.any(),async(req,res,next)=>{
     if(platformOrder){
       await fulfillProdamusMailOrder(pool,orderId,payload,{
         redeemWheelCoupons:(client,savedOrderId)=>redeemWheelCouponOrder(client,savedOrderId),
+        validateUpgradePromo:validateUpgradePromoForOrder,
+        redeemUpgradePromo,
         async grantPremium(client,order){
           const userKey='order:'+order.order_id;
           const password=premiumPasswordForOrder(order.order_id,process.env.AUTH_CREDENTIAL_KEY);

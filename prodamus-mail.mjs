@@ -38,7 +38,12 @@ const eventKey=(provider,id)=>crypto.createHash('sha256').update(provider+':'+id
 
 // Called only after the HTTP handler validates the genuine provider signature,
 // successful payment status and signed checkout/product/price.
-export async function fulfillProdamusMailOrder(pool,orderId,payload,{grantPremium,redeemWheelCoupons=async()=>{}}){
+export async function fulfillProdamusMailOrder(pool,orderId,payload,{
+  grantPremium,
+  redeemWheelCoupons=async()=>{},
+  validateUpgradePromo=async()=>true,
+  redeemUpgradePromo=async()=>true
+}){
   const providerId=String(payload.order_id||'');
   if(!/^[A-Za-z0-9_-]{1,100}$/.test(providerId))throw new CloudPaymentsError('Неизвестный номер платежа',422);
   const currency=String(payload.currency||'rub').trim().toUpperCase();
@@ -68,10 +73,15 @@ export async function fulfillProdamusMailOrder(pool,orderId,payload,{grantPremiu
       [eventKey('prodamus',orderId),eventKey('cloudpayments',orderId)]);
     let outcome=requiresReview?'review':order.status==='pending'&&!already.rowCount?'fulfilled':'duplicate';
     let grant={};
+    if(outcome==='fulfilled'&&order.upgrade_promo_hash&&
+      !await validateUpgradePromo(client,order))outcome='review';
     if(outcome==='fulfilled'&&order.tariff==='premium'){
       grant=await grantPremium(client,order);
       if(grant.review)outcome='review';
     }
+    if(outcome==='fulfilled'&&order.upgrade_promo_hash&&
+      !await redeemUpgradePromo(client,order))
+      throw new CloudPaymentsError('Не удалось подтвердить использование персонального кода',409);
     await redeemWheelCoupons(client,orderId);
     await client.query('INSERT INTO club_cp_payments(transaction_id,order_id,outcome) VALUES($1,$2,$3)',[transactionId,orderId,outcome]);
     await client.query(`INSERT INTO club_cp_payment_events

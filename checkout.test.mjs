@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {createCheckout, createCheckoutQuote, identifyCheckout, premiumPasswordForOrder, quotePrice, normalizeBuyerName, restoreCheckout, verifyCheckoutQuote} from './checkout.mjs';
+import {upgradePromoCodeHash} from './upgrade-promos.mjs';
 
 const key = 'test-key-for-authenticated-order-identifiers';
 const env = {BASIC_PRICE_RUB: '5900', PREMIUM_PRICE_RUB: '6800'};
@@ -173,6 +174,37 @@ test('signed quote locks wheel coupon values, history comparison, and a reserved
     tariff: 'premium', buyerEmail: 'buyer@example.org', buyerName: 'Мария Петрова', promoInput: ''
   }, key, now + 1000), null);
   assert.equal(quote.quoteToken.includes('Анна'), false);
+});
+
+test('validated upgrade quotes lock the premium purchase at 1500 RUB with no stacking', () => {
+  const promo='FZUP-0123456789ABCDEF01234567';
+  const codeHash=upgradePromoCodeHash(promo);
+  const quote=createCheckoutQuote({
+    tariff:'premium',
+    buyerEmail:'buyer@example.org',
+    promoInput:promo,
+    repeatBuyerHistoryStatus:'disabled',
+    wheelCouponHistoryStatus:'disabled',
+    upgradePromo:{codeHash}
+  },key);
+  assert.equal(quote.priceRub,1500);
+  assert.equal(quote.repeatBuyerDiscountRub,0);
+  assert.equal(quote.wheelCouponDiscountRub,0);
+  assert.deepEqual(quote.wheelCouponValues,[]);
+  assert.equal(verifyCheckoutQuote(quote.quoteToken,{
+    tariff:'premium',buyerEmail:'buyer@example.org',promoInput:promo
+  },key),null,'a well-formed but unregistered code cannot verify');
+  assert.throws(()=>quotePrice('premium',promo),/Промокод не найден/u);
+  assert.throws(()=>createCheckoutQuote({
+    tariff:'basic',buyerEmail:'buyer@example.org',promoInput:promo,
+    upgradePromo:{codeHash}
+  },key));
+  const checkout=createCheckout('premium',key,env,'buyer@example.org',promo,'Анна Петрова',0,quote.priceRub);
+  assert.equal(checkout.products[0].price,'1500.00');
+  assert.equal(identifyCheckout({
+    order_num:checkout.order_id,customer_email:checkout.customer_email,
+    products:checkout.products,sum:'1500.00'
+  },key).kind,'site');
 });
 
 test('signed checkout quote locks the displayed price to its email, tariff, promo and expiry', () => {

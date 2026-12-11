@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import {repeatBuyerDiscountForCount} from './repeat-buyer-discounts.mjs';
 import {MAX_PERSONAL_DISCOUNT_RUB, normalizeWheelCouponValues, wheelCouponDiscountForValues, wheelCouponNameTag} from './wheel-coupon-discounts.mjs';
+import {isUpgradePromoHashAllowed, normalizeUpgradePromoCode, upgradePromoCodeHash} from './upgrade-promos.mjs';
 
 const PRODUCTS = {
   basic: {name: 'Клуб «Фабрика заготовок» — Базовый', code: 'b'},
@@ -129,6 +130,7 @@ export function createCheckoutQuote({
   wheelCouponValues = [],
   wheelCouponHistoryStatus = 'checked',
   reservedOrderId = null,
+  upgradePromo = null,
   buyerName
 }, key, now = Date.now()) {
   const email = normalizedEmail(buyerEmail);
@@ -145,12 +147,37 @@ export function createCheckoutQuote({
   if (wheelCouponHistoryStatus !== 'checked' && wheelCouponValues.length) {
     throw new Error('An unavailable wheel coupon lookup cannot grant a discount.');
   }
-  const quote = calculateQuote(
-    tariff,
-    promoInput,
-    repeatBuyerDiscountForCount(repeatBuyerCount, tariff),
-    wheelCouponValues
-  );
+  let quote;
+  if (upgradePromo !== null) {
+    // The checkout route must pass this only after lookupUpgradePromo matched the stored hash.
+    const code = normalizeUpgradePromoCode(promoInput);
+    const codeHash = upgradePromoCodeHash(promoInput);
+    if (
+      tariff !== 'premium' ||
+      !code ||
+      !codeHash ||
+      upgradePromo.codeHash !== codeHash ||
+      wheelCouponValues.length > 0
+    ) throw new Error('Персональный код не подходит для этой покупки');
+    quote = {
+      basePriceRub: CURRENT_PRICES.premium,
+      priceRub: 1500,
+      discountRub: CURRENT_PRICES.premium - 1500,
+      repeatBuyerDiscountRub: 0,
+      availableRepeatBuyerDiscountRub: 0,
+      wheelCouponDiscountRub: 0,
+      wheelCouponValues: [],
+      discountSource: 'promo',
+      codes: [code]
+    };
+  } else {
+    quote = calculateQuote(
+      tariff,
+      promoInput,
+      repeatBuyerDiscountForCount(repeatBuyerCount, tariff),
+      wheelCouponValues
+    );
+  }
   const activeReservationOrderId = quote.wheelCouponValues.length ? reservedOrderId : null;
   if (activeReservationOrderId !== null &&
       (typeof activeReservationOrderId !== 'string' || activeReservationOrderId.length > 180 ||
@@ -158,7 +185,7 @@ export function createCheckoutQuote({
     throw new Error('The reserved wheel coupon order is invalid.');
   }
   const claims = {
-    version: 3,
+    version: upgradePromo ? 4 : 3,
     emailTag: emailTag(email, key),
     tariff,
     buyerNameTag: wheelCouponNameTag(buyerName, key),
@@ -172,16 +199,18 @@ export function createCheckoutQuote({
     reservedOrderId: activeReservationOrderId,
     discountRub: quote.discountRub,
     priceRub: quote.priceRub,
+    upgradePromo: upgradePromo ? {codeHash: upgradePromo.codeHash} : null,
     expiresAt: now + CHECKOUT_QUOTE_TTL_MS
   };
   const payload = Buffer.from(JSON.stringify(claims)).toString('base64url');
   const signature = crypto.createHmac('sha256', key)
-    .update('club-checkout-quote:v3:' + payload).digest('base64url');
+    .update(`club-checkout-quote:v${claims.version}:` + payload).digest('base64url');
   return {
     ...quote,
     repeatBuyerHistoryStatus,
     wheelCouponHistoryStatus,
     reservedOrderId: activeReservationOrderId,
+    upgradePromo: claims.upgradePromo,
     quoteToken: payload + '.' + signature
   };
 }
@@ -196,18 +225,18 @@ export function verifyCheckoutQuote(token, {
   const [payload, signature, extra] = token.split('.');
   if (!payload || !signature || extra !== undefined ||
       !/^[A-Za-z0-9_-]+$/u.test(payload) || !/^[A-Za-z0-9_-]+$/u.test(signature)) return null;
-  const expectedSignature = crypto.createHmac('sha256', key)
-    .update('club-checkout-quote:v3:' + payload).digest('base64url');
-  if (!timingSafeStringEqual(signature, expectedSignature)) return null;
-
   let claims;
   try {
     claims = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8'));
   } catch {
     return null;
   }
+  if (![3, 4].includes(claims?.version)) return null;
+  const expectedSignature = crypto.createHmac('sha256', key)
+    .update(`club-checkout-quote:v${claims.version}:` + payload).digest('base64url');
+  if (!timingSafeStringEqual(signature, expectedSignature)) return null;
   const email = normalizedEmail(buyerEmail);
-  if (!email || claims?.version !== 3 || claims.tariff !== tariff ||
+  if (!email || claims.tariff !== tariff ||
       !Number.isSafeInteger(claims.expiresAt) || claims.expiresAt <= now ||
       claims.expiresAt > now + CHECKOUT_QUOTE_TTL_MS ||
       !['checked', 'unavailable', 'disabled'].includes(claims.repeatBuyerHistoryStatus) ||
@@ -222,6 +251,50 @@ export function verifyCheckoutQuote(token, {
       typeof claims.emailTag !== 'string' ||
       !timingSafeStringEqual(claims.emailTag, emailTag(email, key))) return null;
   try {
+    if (claims.version === 4) {
+      const code = normalizeUpgradePromoCode(promoInput);
+      const codeHash = upgradePromoCodeHash(promoInput);
+      const upgradePromo = claims.upgradePromo;
+      const quote = {
+        basePriceRub: CURRENT_PRICES.premium,
+        priceRub: 1500,
+        discountRub: CURRENT_PRICES.premium - 1500,
+        repeatBuyerDiscountRub: 0,
+        availableRepeatBuyerDiscountRub: 0,
+        wheelCouponDiscountRub: 0,
+        wheelCouponValues: [],
+        discountSource: 'promo',
+        codes: code ? [code] : []
+      };
+      if (
+        !code ||
+        !codeHash ||
+        tariff !== 'premium' ||
+        !upgradePromo ||
+        upgradePromo.codeHash !== codeHash ||
+        !isUpgradePromoHashAllowed(upgradePromo.codeHash) ||
+        !upgradePromoCodeHash(promoInput) ||
+        claims.promo !== code ||
+        claims.repeatBuyerHistoryStatus !== 'disabled' ||
+        claims.wheelCouponHistoryStatus !== 'disabled' ||
+        claims.availableRepeatBuyerDiscountRub !== 0 ||
+        claims.repeatBuyerDiscountRub !== 0 ||
+        claims.wheelCouponDiscountRub !== 0 ||
+        claims.wheelCouponValues.length !== 0 ||
+        claims.reservedOrderId !== null ||
+        claims.discountRub !== quote.discountRub ||
+        claims.priceRub !== quote.priceRub
+      ) return null;
+      return {
+        quote,
+        repeatBuyerHistoryStatus: claims.repeatBuyerHistoryStatus,
+        wheelCouponHistoryStatus: claims.wheelCouponHistoryStatus,
+        reservedOrderId: null,
+        upgradePromo: {
+          codeHash: upgradePromo.codeHash
+        }
+      };
+    }
     const coupons = normalizeWheelCouponValues(claims.wheelCouponValues);
     const quote = calculateQuote(
       tariff,
@@ -243,7 +316,8 @@ export function verifyCheckoutQuote(token, {
       quote,
       repeatBuyerHistoryStatus: claims.repeatBuyerHistoryStatus,
       wheelCouponHistoryStatus: claims.wheelCouponHistoryStatus,
-      reservedOrderId: claims.reservedOrderId
+      reservedOrderId: claims.reservedOrderId,
+      upgradePromo: null
     };
   } catch {
     return null;

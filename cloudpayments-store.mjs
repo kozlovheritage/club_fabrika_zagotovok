@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import {CloudPaymentsError, cents} from './cloudpayments.mjs';
 import {recordMailAccepted,recordMailFailure,PAYMENT_REVIEW_SQL} from './mail-monitor.mjs';
+import {reserveUpgradePromo} from './upgrade-promos.mjs';
 
 const eventKey = (provider, orderId) => crypto.createHash('sha256').update(provider + ':' + orderId).digest('hex');
 export const CLOUD_SCHEMA = [
@@ -40,13 +41,34 @@ export const CLOUD_SCHEMA = [
 const eventDigest=(provider,type,transactionId,status,amountCents,eventTime='')=>
   crypto.createHash('sha256').update([provider,type,transactionId||'',status,amountCents??'',eventTime].join(':')).digest('hex');
 
-export function createCloudStore(pool, {test, grantPremium,receiptProvider=null,redeemWheelCoupons=async()=>{}}) {
+export function createCloudStore(pool, {
+  test,
+  grantPremium,
+  receiptProvider=null,
+  redeemWheelCoupons=async()=>{},
+  validateUpgradePromo=async()=>true,
+  redeemUpgradePromo=async()=>true
+}) {
   return {
-    async saveOrder(checkout, tariff) {
-      await pool.query(`INSERT INTO club_cp_orders
-        (order_id,buyer_email,buyer_name,tariff,amount_cents,test_mode,receipt_provider)
-        VALUES ($1,$2,$3,$4,$5,$6,$7) ON CONFLICT (order_id) DO NOTHING`,
-      [checkout.order_id,checkout.customer_email,checkout.customer_name||null,tariff,cents(checkout.products[0].price),test,receiptProvider]);
+    async saveOrder(checkout, tariff, options={}) {
+      const client=await pool.connect();
+      try{
+        await client.query('BEGIN');
+        await client.query(`INSERT INTO club_cp_orders
+          (order_id,buyer_email,buyer_name,tariff,amount_cents,test_mode,receipt_provider)
+          VALUES ($1,$2,$3,$4,$5,$6,$7) ON CONFLICT (order_id) DO NOTHING`,
+        [checkout.order_id,checkout.customer_email,checkout.customer_name||null,tariff,cents(checkout.products[0].price),test,receiptProvider]);
+        if(options.upgradePromo){
+          await reserveUpgradePromo(client,{
+            ...options.upgradePromo,
+            orderId:checkout.order_id,
+            buyerEmail:options.upgradePromo.buyerEmail||checkout.customer_email,
+            provider:'cloudpayments'
+          });
+        }
+        await client.query('COMMIT');
+      }catch(error){await client.query('ROLLBACK').catch(()=>{});throw error;}
+      finally{client.release();}
     },
     async getOrder(orderId) {
       const result = await pool.query("SELECT * FROM club_cp_orders WHERE order_id=$1 AND payment_provider='cloudpayments'",[orderId]);
@@ -121,10 +143,15 @@ export function createCloudStore(pool, {test, grantPremium,receiptProvider=null,
         const reversed=await client.query(`SELECT ${PAYMENT_REVIEW_SQL} AS required
           FROM club_cp_orders o WHERE o.order_id=$1`,[orderId]);
         if(reversed.rows[0]?.required)outcome='review';
+        if(outcome==='fulfilled'&&order.upgrade_promo_hash&&
+          !await validateUpgradePromo(client,order))outcome='review';
         if (outcome === 'fulfilled' && order.tariff === 'premium') {
           grant = await grantPremium(client, order);
           if (grant.review) outcome = 'review';
         }
+        if(outcome==='fulfilled'&&order.upgrade_promo_hash&&
+          !await redeemUpgradePromo(client,order))
+          throw new CloudPaymentsError('Не удалось подтвердить использование персонального кода',409);
         if(!order.test_mode)await redeemWheelCoupons(client,orderId);
         await client.query('INSERT INTO club_cp_payments (transaction_id,order_id,outcome) VALUES ($1,$2,$3)',
           [transactionId,orderId,outcome]);

@@ -19,9 +19,9 @@ export function mountCloudNotifications(app, express, service) {
 
 export function createCloudService(config, store, {siteUrl, fetcher} = {}) {
   return {
-    async create(checkout, tariff) {
+    async create(checkout, tariff, options = {}) {
       if (!config.enabled) throw new CloudPaymentsError('CloudPayments пока не подключён');
-      await store.saveOrder(checkout,tariff);
+      await store.saveOrder(checkout,tariff,options);
       const order = await store.getOrder(checkout.order_id);
       if (!order || order.status!=='pending') throw new CloudPaymentsError('Этот заказ уже обработан',409);
       let url=order.payment_url;
