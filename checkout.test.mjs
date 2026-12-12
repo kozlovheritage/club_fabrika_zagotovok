@@ -375,3 +375,64 @@ test('premium-only fixed promo codes FABRIKA2PRr and B2fabrikap apply only to pr
   assert.throws(() => quotePrice('premium', 'FABRIKA2PRr SKIDKA1C'), /нельзя суммировать/);
   assert.throws(() => quotePrice('premium', 'B2fabrikap FABRIKA2PRr'), /нельзя суммировать/);
 });
+
+test('active sale codes apply the exact price and 1,100 ₽ off both tariffs', () => {
+  for (const input of ['1fabrikarp1c', '  1FABRIKARP1C  ']) {
+    const quote = quotePrice('premium', input, 4, [2000]);
+    assert.equal(quote.basePriceRub, 8490);
+    assert.equal(quote.priceRub, 5990);
+    assert.equal(quote.discountRub, 2500);
+    assert.equal(quote.discountSource, 'promo');
+    assert.equal(quote.repeatBuyerDiscountRub, 0);
+    assert.equal(quote.wheelCouponDiscountRub, 0);
+    assert.throws(() => quotePrice('basic', input), /только для расширенного тарифа/);
+  }
+
+  for (const [tariff, basePrice, expectedPrice] of [
+    ['premium', 8490, 7390],
+    ['basic', 6990, 5890]
+  ]) {
+    const quote = quotePrice(tariff, 'SborSkidka3x', 4, [2000]);
+    assert.equal(quote.basePriceRub, basePrice);
+    assert.equal(quote.priceRub, expectedPrice);
+    assert.equal(quote.discountRub, 1100);
+    assert.equal(quote.discountSource, 'promo');
+    assert.equal(quote.repeatBuyerDiscountRub, 0);
+    assert.equal(quote.wheelCouponDiscountRub, 0);
+    assert.throws(() => quotePrice(tariff, 'SborSkidka3x SKIDKA1C'), /нельзя суммировать/);
+  }
+});
+
+test('active sale promo prices remain locked in signed quotes and checkout orders', () => {
+  const now = 1_800_000_000_000;
+  for (const [tariff, code, price] of [
+    ['premium', '1fabrikarp1c', 5990],
+    ['premium', 'SborSkidka3x', 7390],
+    ['basic', 'SborSkidka3x', 5890]
+  ]) {
+    const quote = createCheckoutQuote({
+      tariff,
+      buyerEmail: 'Buyer@example.org',
+      promoInput: code,
+      repeatBuyerCount: 4,
+      wheelCouponValues: [2000]
+    }, key, now);
+    assert.equal(quote.priceRub, price);
+    assert.equal(quote.repeatBuyerDiscountRub, 0);
+    assert.equal(quote.wheelCouponDiscountRub, 0);
+
+    const verified = verifyCheckoutQuote(quote.quoteToken, {
+      tariff,
+      buyerEmail: 'buyer@example.org',
+      promoInput: code
+    }, key, now + 1000);
+    assert.equal(verified.quote.priceRub, price);
+
+    const order = createCheckout(
+      tariff, key, env, 'buyer@example.org', code,
+      tariff === 'premium' ? 'Анна Петрова' : undefined,
+      0, verified.quote.priceRub
+    );
+    assert.equal(order.products[0].price, price.toFixed(2));
+  }
+});
