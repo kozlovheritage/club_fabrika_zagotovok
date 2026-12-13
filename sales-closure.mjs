@@ -1,6 +1,11 @@
 // The browser timer is only presentation; this server guard is authoritative.
 // Explicit +03:00 offsets keep the Moscow sale window independent of server timezone.
 const OPENS_AT = Date.parse('2026-12-10T12:00:00+03:00');
+const CLOSES_AT = Date.parse('2026-12-12T21:00:00+03:00');
+
+export function isSaleClosedForNewOrders(now=Date.now()) {
+  return !Number.isFinite(now)||now>=CLOSES_AT;
+}
 
 export function rejectClosedSales(req,res,next,now=Date.now()) {
   // Existing order recovery stays available; only new orders wait for opening.

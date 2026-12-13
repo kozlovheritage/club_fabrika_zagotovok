@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {readFile} from 'node:fs/promises';
-import {rejectClosedSales} from './sales-closure.mjs';
+import {rejectClosedSales,isSaleClosedForNewOrders} from './sales-closure.mjs';
 
 const OPEN_AT=Date.parse('2026-12-10T12:00:00+03:00');
 function requestAt(now,method='POST',path='/session') {
@@ -27,11 +27,26 @@ test('Checkout opens at the exact Moscow opening time',()=>{
   assert.equal(res.statusCode,undefined);
   assert.equal(nextCalled,true);
 });
-test('Checkout stays open after the former scheduled closing time',()=>{
+test('The opening guard passes after closing so existing-order recovery can continue',()=>{
   const formerClose=Date.parse('2026-12-12T21:00:00+03:00');
   const {res,nextCalled}=requestAt(formerClose+1);
   assert.equal(res.statusCode,undefined);
   assert.equal(nextCalled,true);
+});
+test('Fresh order creation closes at the exact Moscow deadline',()=>{
+  const closesAt=Date.parse('2026-12-12T21:00:00+03:00');
+  assert.equal(isSaleClosedForNewOrders(closesAt-1),false);
+  assert.equal(isSaleClosedForNewOrders(closesAt),true);
+  assert.equal(isSaleClosedForNewOrders(closesAt+1),true);
+  assert.equal(isSaleClosedForNewOrders(Number.NaN),true);
+});
+test('Server checks closure only after handling existing reserved orders',async()=>{
+  const source=await readFile(new URL('./server.mjs',import.meta.url),'utf8');
+  const route=source.indexOf("app.post('/api/checkout/session'");
+  const restore=source.indexOf('if(reservedOrderId){',route);
+  const closed=source.indexOf('if(isSaleClosedForNewOrders())',restore);
+  const create=source.indexOf('const checkout=createCheckout(',restore);
+  assert.ok(route>=0&&restore>route&&closed>restore&&create>closed);
 });
 test('Checkout fails closed if the server clock is invalid',()=>{
   const {res,nextCalled}=requestAt(Number.NaN);

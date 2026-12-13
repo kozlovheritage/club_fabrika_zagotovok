@@ -16,7 +16,7 @@ import {createPodcastRouter,loadPodcastCatalog} from './podcast-access.mjs';
 import {readCloudConfig,CloudPaymentsError,cents} from './cloudpayments.mjs';
 import {CLOUD_SCHEMA,createCloudStore,drainAccessMail} from './cloudpayments-store.mjs';
 import {createCloudService,mountCloudNotifications} from './cloudpayments-router.mjs';
-import {rejectClosedSales} from './sales-closure.mjs';
+import {rejectClosedSales,isSaleClosedForNewOrders} from './sales-closure.mjs';
 import {ADMIN_SCHEMA,CHECKOUT_PROVIDER_SCHEMA,createAdminStore} from './admin-store.mjs';
 import {mountAdmin} from './admin-access.mjs';
 import {HISTORY_SCHEMA,createPaymentHistory} from './payment-history.mjs';
@@ -486,6 +486,10 @@ app.post('/api/checkout/session',async(req,res,next)=>{
         : buildPremiumPaidContent(PUBLIC_URL,email,premiumPasswordForOrder(reservedOrderId,process.env.AUTH_CREDENTIAL_KEY));
       return res.set('Cache-Control','no-store').json(checkout);
     }
+    if(isSaleClosedForNewOrders())return res.set('Cache-Control','no-store').status(403).json({
+      code:'SALES_CLOSED',
+      message:'Продажи закрыты'
+    });
     const checkout=createCheckout(tariff,process.env.AUTH_CREDENTIAL_KEY,process.env,email,quote.codes.join(' '),tariff==='premium'?buyerName:undefined,repeatBuyerCount,lockedPriceRub);
     if(!checkout)return res.status(503).json({message:'Оплата пока недоступна'});
     {
